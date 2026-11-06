@@ -7,14 +7,14 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, LineTo,
+    MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, ANTIALIASED_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, BST_CHECKED, DRAWITEMSTRUCT,
+    InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, DRAWITEMSTRUCT,
     ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, SetWindowTheme,
 };
 use windows::Win32::UI::Shell::{
@@ -23,10 +23,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
     LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_OWNERDRAW,
+    BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_OWNERDRAW,
     BS_TYPEMASK, CW_USEDEFAULT, GWL_ID, GWL_STYLE, HMENU, IDC_ARROW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETTEXT,
-    WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WM_SETFONT, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, BS_GROUPBOX, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, PWSTR};
@@ -59,6 +59,12 @@ static FONT: OnceLock<FontHandle> = OnceLock::new();
 static BRUSH_BG: OnceLock<BrushHandle> = OnceLock::new();
 static BRUSH_CARD: OnceLock<BrushHandle> = OnceLock::new();
 static BRUSH_EDIT: OnceLock<BrushHandle> = OnceLock::new();
+
+/// 自绘复选框的勾选状态表（控件 ID -> 是否勾选）。
+/// BS_OWNERDRAW 的按钮不维护勾选态，BM_GETCHECK/SETCHECK 对它无效，
+/// 状态完全由这张表持有；仅 UI 线程读写。
+static CHECKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, bool>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn color(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -237,13 +243,10 @@ unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i3
     let hinstance = GetModuleHandleW(None).unwrap_or_default();
     let cls = util::wide(class);
     let txt = util::wide(text);
-    let ex = if class == "EDIT" {
-        WS_EX_CLIENTEDGE
-    } else {
-        WINDOW_EX_STYLE(0)
-    };
+    // EDIT 不再用 WS_EX_CLIENTEDGE：立体凹陷边框是"老式软件感"的来源，
+    // 去掉后走现代主题的扁平 1px 边框 + WM_CTLCOLOREDIT 深色内底
     let h = CreateWindowExW(
-        ex,
+        WINDOW_EX_STYLE(0),
         PCWSTR(cls.as_ptr()),
         PCWSTR(txt.as_ptr()),
         WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
@@ -258,9 +261,10 @@ unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i3
     )
     .unwrap_or_default();
     SendMessageW(h, WM_SETFONT, Some(WPARAM(font().0 as usize)), Some(LPARAM(1)));
-    // 禁用视觉主题：带主题时按钮/编辑框会忽略 WM_CTLCOLOR 返回的深色画刷，
-    // 关掉后经典样式 + 深底画刷才能统一接管，整窗配色不再"只换背景"
-    if class == "BUTTON" || class == "EDIT" {
+    // 仅 BUTTON 禁用主题（复选框/普通按钮全部 owner-draw 自绘接管）；
+    // EDIT 保留现代主题：带主题的编辑框内底仍遵循 WM_CTLCOLOREDIT 的深色画刷，
+    // 且边框是扁平细线，视觉上不再凹陷
+    if class == "BUTTON" {
         let _ = SetWindowTheme(h, windows::core::w!(""), windows::core::w!(""));
     }
     h
@@ -273,18 +277,18 @@ unsafe fn build_controls(parent: HWND) {
     for (i, m) in ALL_METRICS.iter().enumerate() {
         let col = (i / 5) as i32;
         let row = (i % 5) as i32;
-        let h = child(
+        child(
             parent,
             "BUTTON",
             m.label(),
-            BS_AUTOCHECKBOX as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP.0,
             26 + col * 138,
             40 + row * 22,
             130,
             18,
             IDC_DISP_BASE + i as u32,
         );
-        set_check(h, false);
+        set_check(parent, IDC_DISP_BASE + i as u32, false);
     }
 
     // ---- 记录指标 ----
@@ -292,18 +296,18 @@ unsafe fn build_controls(parent: HWND) {
     for (i, m) in ALL_METRICS.iter().enumerate() {
         let col = (i / 5) as i32;
         let row = (i % 5) as i32;
-        let h = child(
+        child(
             parent,
             "BUTTON",
             m.label(),
-            BS_AUTOCHECKBOX as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP.0,
             26 + col * 138,
             200 + row * 22,
             130,
             18,
             IDC_REC_BASE + i as u32,
         );
-        set_check(h, true);
+        set_check(parent, IDC_REC_BASE + i as u32, true);
     }
 
     // ---- 采集设置（行距放宽：标题区 32px、目录区 22px/22px、自动记录 30px） ----
@@ -316,7 +320,7 @@ unsafe fn build_controls(parent: HWND) {
     child(parent, "EDIT", "", WS_TABSTOP.0, 26, 416, 320, 22, IDC_EDIT_DIR);
     // 浏览按钮与左侧目录输入框垂直居中（两者中线同为 y=427）
     child(parent, "BUTTON", "浏览...", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 354, 415, 76, 24, IDC_BTN_BROWSE);
-    child(parent, "BUTTON", "启动时自动开始记录", BS_AUTOCHECKBOX as u32, 26, 448, 200, 18, IDC_CHK_AUTOSTART);
+    child(parent, "BUTTON", "启动时自动开始记录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 26, 448, 200, 18, IDC_CHK_AUTOSTART);
 
     // ---- 动作按钮（2 行 × 3 个均匀网格：x=12/158/304，宽 138，列完全对齐） ----
     child(parent, "BUTTON", "开始记录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 12, 496, 138, 28, super::CMD_START_RECORD);
@@ -328,19 +332,18 @@ unsafe fn build_controls(parent: HWND) {
     child(parent, "STATIC", "", 0, 12, 574, 430, 20, IDC_STATUS);
 }
 
-unsafe fn set_check(h: HWND, checked: bool) {
-    SendMessageW(
-        h,
-        BM_SETCHECK,
-        Some(WPARAM(if checked { BST_CHECKED.0 as usize } else { 0 })),
-        Some(LPARAM(0)),
-    );
+/// 设置自绘复选框的勾选状态并触发重绘
+fn set_check(parent: HWND, id: u32, checked: bool) {
+    CHECKS.lock().unwrap().insert(id, checked);
+    unsafe {
+        let h = GetDlgItem(Some(parent), id as i32).unwrap_or_default();
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(h), None, false);
+    }
 }
 
-unsafe fn get_check(id: u32, parent: HWND) -> bool {
-    let h = GetDlgItem(Some(parent), id as i32).unwrap_or_default();
-    let r = SendMessageW(h, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0)));
-    r.0 == BST_CHECKED.0 as isize
+/// 读取自绘复选框的勾选状态（无记录视为未勾选）
+fn get_check(id: u32) -> bool {
+    CHECKS.lock().unwrap().get(&id).copied().unwrap_or(false)
 }
 
 unsafe fn get_text(parent: HWND, id: u32) -> String {
@@ -365,12 +368,12 @@ unsafe fn set_text(parent: HWND, id: u32, text: &str) {
 /// 从界面读取全部设置并应用
 unsafe fn apply(parent: HWND) {
     // 1. 界面取值（纯窗口操作，不持锁）
-    let disp = selected(parent, IDC_DISP_BASE);
-    let rec = selected(parent, IDC_REC_BASE);
+    let disp = selected(IDC_DISP_BASE);
+    let rec = selected(IDC_REC_BASE);
     let refresh = get_text(parent, IDC_EDIT_REFRESH);
     let interval = get_text(parent, IDC_EDIT_REC_INTERVAL);
     let dir = get_text(parent, IDC_EDIT_DIR).trim().to_string();
-    let autostart = get_check(IDC_CHK_AUTOSTART, parent);
+    let autostart = get_check(IDC_CHK_AUTOSTART);
 
     // 2. 一次性写回配置，并取出后续需要的句柄（不在此处做窗口操作）
     let taken = super::with_ctx(|ctx| {
@@ -407,11 +410,11 @@ unsafe fn apply(parent: HWND) {
     set_status(parent, "设置已保存。");
 }
 
-unsafe fn selected(parent: HWND, base: u32) -> Vec<Metric> {
+unsafe fn selected(base: u32) -> Vec<Metric> {
     ALL_METRICS
         .iter()
         .enumerate()
-        .filter(|(i, _)| get_check(base + *i as u32, parent))
+        .filter(|(i, _)| get_check(base + *i as u32))
         .map(|(_, m)| *m)
         .collect()
 }
@@ -503,28 +506,73 @@ unsafe fn draw_button(di: &DRAWITEMSTRUCT) {
     let _ = DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 }
 
+/// owner-draw 复选框：圆角方块（选中=绿色填充+白色对勾，未选中=扁平底+灰边）+ 白色标签，
+/// 取代系统经典复选框的立体凹陷样式
+unsafe fn draw_checkbox(di: &DRAWITEMSTRUCT) {
+    let hdc = di.hDC;
+    let rc = &di.rcItem;
+    let checked = get_check(di.CtlID);
+    let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
+
+    // 14px 圆角方块，垂直居中
+    const BOX: i32 = 14;
+    let bx = rc.left;
+    let by = rc.top + (rc.bottom - rc.top - BOX) / 2;
+    let (bg, border) = if disabled {
+        (color(48, 46, 45), color(70, 68, 66))
+    } else if checked {
+        (color(58, 138, 100), color(58, 138, 100))
+    } else {
+        (color(56, 54, 52), color(110, 106, 102))
+    };
+    let br = CreateSolidBrush(bg);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let ob = SelectObject(hdc, HGDIOBJ(br.0));
+    let op = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, bx, by, bx + BOX, by + BOX, 6, 6);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    let _ = DeleteObject(HGDIOBJ(br.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+
+    // 白色对勾（2px 圆头折线：短下 → 长上）
+    if checked {
+        let cp = CreatePen(PS_SOLID, 2, color(240, 248, 242));
+        let oc = SelectObject(hdc, HGDIOBJ(cp.0));
+        let _ = MoveToEx(hdc, bx + 3, by + 7, None);
+        let _ = LineTo(hdc, bx + 6, by + 10);
+        let _ = LineTo(hdc, bx + 11, by + 4);
+        SelectObject(hdc, oc);
+        let _ = DeleteObject(HGDIOBJ(cp.0));
+    }
+
+    // 标签：方块右侧垂直居中
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, if disabled { color(122, 120, 118) } else { color(232, 234, 236) });
+    SelectObject(hdc, HGDIOBJ(font().0));
+    let mut t = read_button_text(di.hwndItem);
+    let mut tr = RECT {
+        left: rc.left + BOX + 6,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let _ = DrawTextW(hdc, &mut t, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+}
+
 unsafe fn fill_from_config(parent: HWND) {
     // 不访问全局上下文：本函数由 WM_CREATE 同步触发，外层可能正持有该锁（重入会死锁）
     let Some(cfg) = PENDING_CONFIG.with(|p| p.borrow().clone()) else {
         return;
     };
     for (i, m) in ALL_METRICS.iter().enumerate() {
-        set_check(
-            GetDlgItem(Some(parent), (IDC_DISP_BASE + i as u32) as i32).unwrap_or_default(),
-            cfg.display_metrics.contains(m),
-        );
-        set_check(
-            GetDlgItem(Some(parent), (IDC_REC_BASE + i as u32) as i32).unwrap_or_default(),
-            cfg.record_metrics.contains(m),
-        );
+        set_check(parent, IDC_DISP_BASE + i as u32, cfg.display_metrics.contains(m));
+        set_check(parent, IDC_REC_BASE + i as u32, cfg.record_metrics.contains(m));
     }
     set_text(parent, IDC_EDIT_REFRESH, &format!("{}", cfg.refresh_secs));
     set_text(parent, IDC_EDIT_REC_INTERVAL, &format!("{}", cfg.record_interval_secs));
     set_text(parent, IDC_EDIT_DIR, &cfg.record_dir);
-    set_check(
-        GetDlgItem(Some(parent), IDC_CHK_AUTOSTART as i32).unwrap_or_default(),
-        cfg.autostart_record,
-    );
+    set_check(parent, IDC_CHK_AUTOSTART, cfg.autostart_record);
 }
 
 /// 选择日志目录
@@ -602,16 +650,35 @@ pub(super) unsafe extern "system" fn wnd_proc(
             }
             LRESULT(edit_brush().0 as isize)
         }
-        // owner-draw 按钮：深色圆角自绘
+        // owner-draw：指标/自动记录复选框走自绘复选框，其余走自绘按钮
         WM_DRAWITEM => {
             unsafe {
-                let di = lparam.0 as *mut DRAWITEMSTRUCT;
-                draw_button(&*di);
+                let di = &*(lparam.0 as *mut DRAWITEMSTRUCT);
+                let n = ALL_METRICS.len() as u32;
+                let is_chk = (di.CtlID >= IDC_DISP_BASE && di.CtlID < IDC_DISP_BASE + n)
+                    || (di.CtlID >= IDC_REC_BASE && di.CtlID < IDC_REC_BASE + n)
+                    || di.CtlID == IDC_CHK_AUTOSTART;
+                if is_chk {
+                    draw_checkbox(di);
+                } else {
+                    draw_button(di);
+                }
             }
             LRESULT(1)
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u32;
+            let notify = (wparam.0 >> 16) as u16;
+            // 自绘复选框点击：翻转状态表 + 重绘（BN_CLICKED）
+            let n = ALL_METRICS.len() as u32;
+            let is_chk = (id >= IDC_DISP_BASE && id < IDC_DISP_BASE + n)
+                || (id >= IDC_REC_BASE && id < IDC_REC_BASE + n)
+                || id == IDC_CHK_AUTOSTART;
+            if is_chk && notify == 0 {
+                let next = !get_check(id);
+                set_check(hwnd, id, next);
+                LRESULT(0)
+            } else {
             match id {
                 IDC_BTN_BROWSE => {
                     browse_dir();
@@ -631,6 +698,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
                 }
             }
             LRESULT(0)
+            }
         }
         WM_CLOSE => {
             DestroyWindow(hwnd).ok();

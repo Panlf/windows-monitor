@@ -1,5 +1,6 @@
 //! 界面公共部分：全局上下文、菜单动作、辅助函数
 
+pub mod menu;
 pub mod overlay;
 pub mod settings;
 pub mod tray;
@@ -185,11 +186,24 @@ pub fn generate_report() {
     }
 }
 
-/// 退出前等待在途报告线程结束（正常情况下报告很快生成完，不会阻塞退出）
+/// 退出前等待在途报告线程结束：最多等 3 秒，超时放弃（detach），
+/// 防止报告线程卡在 MessageBox/浏览器拉起等用户交互上把退出永久阻塞
 pub fn join_report_threads() {
     let Ok(mut list) = REPORT_THREADS.lock() else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     for h in list.drain(..) {
-        let _ = h.join();
+        loop {
+            if h.is_finished() {
+                let _ = h.join();
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                util::debug_log("退出：报告线程 3 秒未结束，放弃等待（后台继续写完，进程不阻塞）");
+                drop(h); // drop JoinHandle = detach，线程继续运行
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -202,10 +216,12 @@ fn report_path(dir: &str) -> PathBuf {
 
 /// 退出程序（保存配置、停止采样线程）
 pub fn exit_app() {
+    util::debug_log("退出：开始（保存配置）");
     save_config();
     with_ctx(|ctx| {
         ctx.shared.running.store(false, std::sync::atomic::Ordering::Relaxed);
     });
+    util::debug_log("退出：采样停止标记已设置，发送 WM_QUIT");
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
     }

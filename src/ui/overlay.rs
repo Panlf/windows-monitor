@@ -11,31 +11,27 @@
 //! 无兼容性坑，且透明度可以直接复用设置里的 opacity）。
 
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateDIBSection, CreateFontW, CreateCompatibleDC, CreatePen, CreateSolidBrush,
+    BeginPaint, CreateDIBSection, CreateFontW, CreateCompatibleDC, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, GetMonitorInfoW,
-    MonitorFromPoint, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextCharacterExtra,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextCharacterExtra,
     SetTextColor, TextOutW, ANTIALIASED_QUALITY, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, CLIP_DEFAULT_PRECIS, DIB_RGB_COLORS, DEFAULT_CHARSET,
-    DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH,
     HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowRect, IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetMenuInfo, SetTimer, SetWindowPos, ShowWindow,
-    TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow, HTCAPTION, HMENU, IDC_ARROW, MENUINFO,
-    MIM_BACKGROUND, MF_OWNERDRAW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOZORDER,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect, IsWindowVisible, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, HTCAPTION, IDC_ARROW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -52,7 +48,6 @@ const ROW_H: i32 = 21;
 const LINE_GAP: i32 = 13; // 组间间距（含分隔线）
 const ROUND_R: i32 = 14; // 圆角半径
 const DOT: i32 = 12; // 状态点直径
-const SEP_ID: u32 = 0xFFFF; // owner-draw 菜单分隔线 ID
 
 // 状态点取值
 const ST_IDLE: u8 = 0;
@@ -124,24 +119,6 @@ fn fonts() -> Fonts {
     let out = Fonts { title: f.title, section: f.section, label: f.label, value: f.value };
     *g = Some((d, f));
     out
-}
-
-// ---- 面板画刷（仅右键菜单用） ----
-
-struct BrushHandle(HBRUSH);
-unsafe impl Send for BrushHandle {}
-unsafe impl Sync for BrushHandle {}
-
-static BRUSH_MENU_BG: OnceLock<BrushHandle> = OnceLock::new();
-
-fn color(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
-}
-
-fn menu_bg_brush() -> HBRUSH {
-    BRUSH_MENU_BG
-        .get_or_init(|| BrushHandle(unsafe { CreateSolidBrush(color(44, 42, 41)) }))
-        .0
 }
 
 // ---- 分层表面：32bpp 顶层向下 DIB（预乘 alpha），尺寸变化时重建 ----
@@ -561,29 +538,6 @@ pub unsafe extern "system" fn wnd_proc(
             relayout(hwnd);
             LRESULT(0)
         }
-        // owner-draw 菜单：量尺寸
-        WM_MEASUREITEM => {
-            unsafe {
-                let mi = lparam.0 as *mut MEASUREITEMSTRUCT;
-                let m = &mut *mi;
-                if m.itemID == SEP_ID {
-                    m.itemWidth = 10;
-                    m.itemHeight = 9;
-                } else {
-                    m.itemWidth = 230;
-                    m.itemHeight = 30;
-                }
-            }
-            LRESULT(1)
-        }
-        // owner-draw 菜单：绘制
-        WM_DRAWITEM => {
-            unsafe {
-                let di = lparam.0 as *mut DRAWITEMSTRUCT;
-                draw_menu_item(&*di);
-            }
-            LRESULT(1)
-        }
         // 左键按住拖动窗口（转入标题栏拖动逻辑）
         WM_LBUTTONDOWN => {
             SendMessageW(
@@ -595,7 +549,7 @@ pub unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            show_menu(hwnd);
+            super::menu::show(hwnd);
             LRESULT(0)
         }
         // 托盘图标回调
@@ -604,7 +558,7 @@ pub unsafe extern "system" fn wnd_proc(
             if mouse == WM_LBUTTONUP {
                 super::settings::open();
             } else if mouse == WM_RBUTTONUP {
-                show_menu(hwnd);
+                super::menu::show(hwnd);
             }
             LRESULT(0)
         }
@@ -639,147 +593,8 @@ pub unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn append_owner_item(menu: HMENU, texts: &mut Vec<Vec<u16>>, id: u32, text: &str) {
-    texts.push(util::wide(text));
-    let ptr = PCWSTR(texts.last().unwrap().as_ptr());
-    let _ = AppendMenuW(menu, MF_OWNERDRAW, id as usize, ptr);
-}
-
-unsafe fn append_owner_sep(menu: HMENU) {
-    let _ = AppendMenuW(menu, MF_OWNERDRAW, SEP_ID as usize, PCWSTR(std::ptr::null()));
-}
-
-/// 右键菜单（owner-draw 深色，配合毛玻璃主题）
-unsafe fn show_menu(hwnd: HWND) {
-    let rec = super::with_ctx(|ctx| {
-        matches!(*ctx.shared.status.lock().unwrap(), Status::Recording { .. })
-    })
-    .unwrap_or(false);
-
-    let menu = match CreatePopupMenu() {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-    // owner-draw 菜单的 itemData 是文本指针（系统不复制），必须保证文本活到菜单销毁
-    let mut texts: Vec<Vec<u16>> = Vec::new();
-
-    append_owner_item(menu, &mut texts, super::CMD_SETTINGS, "设置(&S)");
-    let visible_now = super::with_ctx(|ctx| ctx.config.overlay_visible).unwrap_or(true);
-    let toggle_text = if visible_now { "隐藏悬浮窗(&H)" } else { "显示悬浮窗(&H)" };
-    append_owner_item(menu, &mut texts, super::CMD_TOGGLE_OVERLAY, toggle_text);
-    append_owner_sep(menu);
-    if rec {
-        append_owner_item(menu, &mut texts, super::CMD_STOP_RECORD, "停止记录(&T)");
-    } else {
-        append_owner_item(menu, &mut texts, super::CMD_START_RECORD, "开始记录(&R)");
-    }
-    append_owner_item(menu, &mut texts, super::CMD_REPORT, "生成分析报告(&G)");
-    append_owner_item(menu, &mut texts, super::CMD_OPEN_DIR, "打开日志目录(&O)");
-    append_owner_sep(menu);
-    append_owner_item(menu, &mut texts, super::CMD_EXIT, "退出(&X)");
-
-    // 菜单整体深色背景
-    let mut mi = MENUINFO::default();
-    mi.cbSize = std::mem::size_of::<MENUINFO>() as u32;
-    mi.fMask = MIM_BACKGROUND;
-    mi.hbrBack = menu_bg_brush();
-    let _ = SetMenuInfo(menu, &mi);
-
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-        pt.x,
-        pt.y,
-        None,
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-}
-
-unsafe fn read_wide_ptr(p: *const u16) -> String {
-    let mut buf = [0u16; 64];
-    for i in 0..64 {
-        let c = *p.add(i);
-        if c == 0 {
-            return String::from_utf16_lossy(&buf[..i]);
-        }
-        buf[i] = c;
-    }
-    String::from_utf16_lossy(&buf)
-}
-
-unsafe fn draw_menu_item(di: &DRAWITEMSTRUCT) {
-    let hdc = di.hDC;
-    let rc = &di.rcItem;
-    let selected = di.itemState.0 & ODS_SELECTED.0 != 0;
-    let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
-
-    // 分隔线：只画线，不参与选中高亮
-    if di.itemID == SEP_ID {
-        let line = CreateSolidBrush(color(88, 84, 82));
-        let lr = RECT {
-            left: rc.left + 12,
-            top: rc.top + 4,
-            right: rc.right - 12,
-            bottom: rc.top + 5,
-        };
-        FillRect(hdc, &lr, line);
-        let _ = DeleteObject(HGDIOBJ(line.0));
-        return;
-    }
-
-    // 背景：选中态用白色微透圆角块（内缩 3px，圆角 8px），否则深玻璃底
-    if selected {
-        let hot = color(60, 57, 55); // ≈ 白色 10% 叠在深底上
-        let b = CreateSolidBrush(hot);
-        let pen = CreatePen(PS_SOLID, 1, hot);
-        let old_b = SelectObject(hdc, HGDIOBJ(b.0));
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(
-            hdc,
-            rc.left + 3,
-            rc.top + 2,
-            rc.right - 3,
-            rc.bottom - 2,
-            8,
-            8,
-        );
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(b.0));
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    } else {
-        let b = CreateSolidBrush(color(44, 42, 41));
-        FillRect(hdc, rc, b);
-        let _ = DeleteObject(HGDIOBJ(b.0));
-    }
-
-    if di.itemData == 0 {
-        return;
-    }
-    let text = read_wide_ptr(di.itemData as *const u16);
-
-    let tc = if disabled {
-        color(140, 138, 136)
-    } else {
-        color(244, 243, 242)
-    };
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, tc);
-    SelectObject(hdc, HGDIOBJ(fonts().label.0));
-
-    let mut tr = RECT {
-        left: rc.left + 14,
-        top: rc.top,
-        right: rc.right - 8,
-        bottom: rc.bottom,
-    };
-    let mut t = util::wide(&text);
-    DrawTextW(hdc, &mut t, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+fn color(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
 /// 画实心圆点（状态指示）

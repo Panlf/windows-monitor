@@ -127,18 +127,33 @@ fn main() {
     }
 
     // 主消息循环
+    // 注意：GetMessageW 出错返回 -1，as_bool() 也是 true——必须显式排除，
+    // 否则 -1 会被当作有效消息无限循环（忙等卡死 + CPU 100%）
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if r.0 == -1 {
+            util::debug_log("UI: GetMessageW 返回 -1，消息循环终止");
+            break;
+        }
+        if !r.as_bool() {
+            break; // WM_QUIT
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    util::debug_log("退出：消息循环已退出");
 
     ui::tray::remove(overlay_hwnd);
     ui::save_config();
-    ui::join_report_threads(); // 等待在途报告线程写完 HTML
-    sampler_handle.join().ok();
+    util::debug_log("退出：托盘与配置收尾完成");
+    ui::join_report_threads(); // 有界等待在途报告线程写完 HTML
+    // 采样线程不 join：它可能阻塞在底层驱动调用（AMD PMLog/WinRing0 ioctl），
+    // join 会把退出卡死；进程退出时由 OS 统一回收线程与句柄
+    drop(sampler_handle);
+    util::debug_log("退出：收尾完成");
     unsafe {
         let _ = CloseHandle(mutex);
     }
