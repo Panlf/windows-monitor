@@ -61,6 +61,11 @@ impl Recorder {
         self.rows
     }
 
+    /// 记录间隔（秒）：采样线程据此调度采集周期，避免录制时无谓的高频采集
+    pub fn interval_secs(&self) -> u32 {
+        self.interval
+    }
+
     fn on(&self, m: Metric) -> bool {
         self.metrics.contains(&m)
     }
@@ -68,7 +73,10 @@ impl Recorder {
     /// 按记录间隔节流写入一行
     pub fn write_if_due(&mut self, s: &Sample) {
         if let Some(last) = self.last_write_t {
-            if s.t - last < self.interval as i64 {
+            let dt = s.t - last;
+            // 时钟回退（NTP 校正/手动改时间）时 dt 为负，条件会恒真导致永久停写；
+            // 负差值直接放行写入，并重置基准到当前时间。
+            if dt >= 0 && dt < self.interval as i64 {
                 return;
             }
         }
@@ -76,44 +84,93 @@ impl Recorder {
 
         let mut line = format!("{},", s.t);
         // 固定列（顺序必须与表头一致）
-        line.push_str(&f(if self.on(Metric::CpuUsage) { Some(s.cpu_pct) } else { None }, 1));
+        line.push_str(&f(
+            if self.on(Metric::CpuUsage) {
+                Some(s.cpu_pct)
+            } else {
+                None
+            },
+            1,
+        ));
         line.push(',');
-        line.push_str(&i(if self.on(Metric::CpuFreq) { Some(s.cpu_freq_mhz as i64) } else { None }));
+        line.push_str(&i(if self.on(Metric::CpuFreq) {
+            Some(s.cpu_freq_mhz as i64)
+        } else {
+            None
+        }));
         line.push(',');
         line.push_str(&f(s.cpu_temp_c.filter(|_| self.on(Metric::CpuTemp)), 1));
         line.push(',');
-        line.push_str(&f(if self.on(Metric::MemUsage) { Some(s.mem_pct) } else { None }, 1));
+        line.push_str(&f(
+            if self.on(Metric::MemUsage) {
+                Some(s.mem_pct)
+            } else {
+                None
+            },
+            1,
+        ));
         line.push(',');
-        line.push_str(&f(if self.on(Metric::MemUsage) { Some(s.mem_used_gb) } else { None }, 2));
+        line.push_str(&f(
+            if self.on(Metric::MemUsage) {
+                Some(s.mem_used_gb)
+            } else {
+                None
+            },
+            2,
+        ));
         line.push(',');
         line.push_str(&f(s.gpu_pct.filter(|_| self.on(Metric::GpuUsage)), 1));
         line.push(',');
-        line.push_str(&i(
-            s.gpu_freq_mhz.filter(|_| self.on(Metric::GpuFreq)).map(|v| v as i64),
-        ));
+        line.push_str(&i(s
+            .gpu_freq_mhz
+            .filter(|_| self.on(Metric::GpuFreq))
+            .map(|v| v as i64)));
         line.push(',');
         line.push_str(&f(s.gpu_temp_c.filter(|_| self.on(Metric::GpuTemp)), 1));
         line.push(',');
         line.push_str(&f(s.gpu_mem_pct.filter(|_| self.on(Metric::GpuMem)), 1));
         line.push(',');
-        line.push_str(&i(if self.on(Metric::NetDown) { Some(s.net_down_bps as i64) } else { None }));
+        line.push_str(&i(if self.on(Metric::NetDown) {
+            Some(s.net_down_bps as i64)
+        } else {
+            None
+        }));
         line.push(',');
-        line.push_str(&i(if self.on(Metric::NetUp) { Some(s.net_up_bps as i64) } else { None }));
+        line.push_str(&i(if self.on(Metric::NetUp) {
+            Some(s.net_up_bps as i64)
+        } else {
+            None
+        }));
         line.push(',');
-        line.push_str(&i(if self.on(Metric::DiskRead) { Some(s.disk_read_bps as i64) } else { None }));
+        line.push_str(&i(if self.on(Metric::DiskRead) {
+            Some(s.disk_read_bps as i64)
+        } else {
+            None
+        }));
         line.push(',');
-        line.push_str(&i(if self.on(Metric::DiskWrite) { Some(s.disk_write_bps as i64) } else { None }));
+        line.push_str(&i(if self.on(Metric::DiskWrite) {
+            Some(s.disk_write_bps as i64)
+        } else {
+            None
+        }));
 
         for d in &self.disk_names {
             let ds = s.disks.iter().find(|x| &x.name == d);
             line.push(',');
             line.push_str(&f(
-                ds.and_then(|x| if self.on(Metric::DiskUsage) { Some(x.used_pct) } else { None }),
+                ds.and_then(|x| {
+                    if self.on(Metric::DiskUsage) {
+                        Some(x.used_pct)
+                    } else {
+                        None
+                    }
+                }),
                 1,
             ));
             line.push(',');
             line.push_str(&f(
-                ds.and_then(|x| x.temp_c).filter(|_| self.on(Metric::DiskTemp)),
+                ds.and_then(|x| x.temp_c)
+                    .filter(|_| self.on(Metric::DiskTemp)),
                 1,
             ));
         }
@@ -154,7 +211,10 @@ pub fn latest_csv(dir: &str) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().map(|x| x.eq_ignore_ascii_case("csv")).unwrap_or(false) {
+        if p.extension()
+            .map(|x| x.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false)
+        {
             let t = e.metadata().and_then(|m| m.modified()).ok();
             if let Some(t) = t {
                 if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {

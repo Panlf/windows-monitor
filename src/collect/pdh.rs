@@ -51,7 +51,9 @@ impl PdhQuery {
     pub fn array(&self, c: &PDH_HCOUNTER) -> Vec<(String, f64)> {
         let mut size: u32 = 0;
         let mut count: u32 = 0;
-        let st = unsafe { PdhGetFormattedCounterArrayW(*c, PDH_FMT_DOUBLE, &mut size, &mut count, None) };
+        let st = unsafe {
+            PdhGetFormattedCounterArrayW(*c, PDH_FMT_DOUBLE, &mut size, &mut count, None)
+        };
         if st != 0 && st != PDH_MORE_DATA {
             return Vec::new();
         }

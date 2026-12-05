@@ -62,7 +62,11 @@ impl Config {
         };
         for raw in text.lines() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with('[')
+            {
                 continue;
             }
             let (k, v) = match line.split_once('=') {
@@ -74,7 +78,8 @@ impl Config {
                 "x" => cfg.overlay_x = parse_int(&v, cfg.overlay_x),
                 "y" => cfg.overlay_y = parse_int(&v, cfg.overlay_y),
                 "opacity" => {
-                    cfg.overlay_opacity = parse_int(&v, cfg.overlay_opacity as i32).clamp(60, 255) as u8
+                    cfg.overlay_opacity =
+                        parse_int(&v, cfg.overlay_opacity as i32).clamp(60, 255) as u8
                 }
                 "refresh_secs" => {
                     cfg.refresh_secs = parse_int(&v, cfg.refresh_secs as i32).clamp(1, 3600) as u32
@@ -86,7 +91,8 @@ impl Config {
                     }
                 }
                 "record_interval_secs" => {
-                    cfg.record_interval_secs = parse_int(&v, cfg.record_interval_secs as i32).clamp(1, 86400) as u32
+                    cfg.record_interval_secs =
+                        parse_int(&v, cfg.record_interval_secs as i32).clamp(1, 86400) as u32
                 }
                 "record_metrics" => cfg.record_metrics = parse_metrics(&v),
                 "autostart_record" => cfg.autostart_record = parse_bool(&v),
@@ -132,11 +138,19 @@ impl Config {
             self.overlay_y,
             self.overlay_opacity,
             self.refresh_secs,
-            ALL_METRICS.iter().map(|m| m.key()).collect::<Vec<_>>().join(","),
+            ALL_METRICS
+                .iter()
+                .map(|m| m.key())
+                .collect::<Vec<_>>()
+                .join(","),
             join_metrics(&self.display_metrics),
             self.record_dir,
             self.record_interval_secs,
-            ALL_METRICS.iter().map(|m| m.key()).collect::<Vec<_>>().join(","),
+            ALL_METRICS
+                .iter()
+                .map(|m| m.key())
+                .collect::<Vec<_>>()
+                .join(","),
             join_metrics(&self.record_metrics),
             self.autostart_record as i32,
             self.warned_no_admin as i32,

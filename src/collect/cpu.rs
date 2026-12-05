@@ -55,8 +55,7 @@ pub fn cpu_freq_mhz() -> Option<u32> {
         GetNativeSystemInfo(&mut sys);
     }
     let n = sys.dwNumberOfProcessors.max(1) as usize;
-    let mut buf: Vec<PROCESSOR_POWER_INFORMATION> =
-        vec![PROCESSOR_POWER_INFORMATION::default(); n];
+    let mut buf: Vec<PROCESSOR_POWER_INFORMATION> = vec![PROCESSOR_POWER_INFORMATION::default(); n];
     let size = (n * std::mem::size_of::<PROCESSOR_POWER_INFORMATION>()) as u32;
     let st = unsafe {
         CallNtPowerInformation(
@@ -96,7 +95,9 @@ pub fn cpu_vendor() -> &'static str {
             .chain(r.edx.to_le_bytes())
             .chain(r.ecx.to_le_bytes())
             .collect();
-        String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string()
+        String::from_utf8_lossy(&bytes)
+            .trim_end_matches('\0')
+            .to_string()
     })
 }
 

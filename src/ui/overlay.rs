@@ -13,27 +13,26 @@
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::Mutex;
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateDIBSection, CreateFontW, CreateCompatibleDC, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, GetMonitorInfoW,
-    MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextCharacterExtra,
-    SetTextColor, TextOutW, ANTIALIASED_QUALITY, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, CLIP_DEFAULT_PRECIS, DIB_RGB_COLORS, DEFAULT_CHARSET,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH,
-    HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    TRANSPARENT,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, GetMonitorInfoW, MonitorFromPoint,
+    ReleaseDC, SelectObject, SetBkMode, SetTextCharacterExtra, SetTextColor, TextOutW,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect, IsWindowVisible, LoadCursorW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, HTCAPTION, IDC_ARROW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    UpdateLayeredWindow, HTCAPTION, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::PCWSTR;
 
 use crate::metrics::{Metric, Sample, ALL_METRICS, CATEGORY_ORDER};
 use crate::sample_row::Row;
@@ -60,7 +59,11 @@ static DPI: AtomicI32 = AtomicI32::new(0);
 
 fn dpi() -> i32 {
     let d = DPI.load(Ordering::Relaxed);
-    if d > 0 { d } else { 96 }
+    if d > 0 {
+        d
+    } else {
+        96
+    }
 }
 
 /// 96 基准值 → 当前 DPI 像素值
@@ -84,20 +87,35 @@ static FONTS: Mutex<Option<(i32, Fonts)>> = Mutex::new(None);
 fn make_font(size: i32, weight: i32) -> HFONT {
     unsafe {
         CreateFontW(
-            size, 0, 0, 0, weight, 0, 0, 0,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-            FF_DONTCARE.0 as u32, PCWSTR(util::wide("Segoe UI").as_ptr()),
+            size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            FF_DONTCARE.0 as u32,
+            PCWSTR(util::wide("Segoe UI").as_ptr()),
         )
     }
 }
 
 fn fonts() -> Fonts {
     let d = dpi();
-    let mut g = FONTS.lock().unwrap();
+    let mut g = util::lock_recover(&FONTS);
     if let Some((cached, f)) = g.as_ref() {
         if *cached == d {
-            return Fonts { title: f.title, section: f.section, label: f.label, value: f.value };
+            return Fonts {
+                title: f.title,
+                section: f.section,
+                label: f.label,
+                value: f.value,
+            };
         }
     }
     // DPI 变化重建前先删除旧字体，否则 4 个 HFONT 每次跨屏拖动泄漏一次
@@ -116,7 +134,12 @@ fn fonts() -> Fonts {
         value: make_font(s(-12), 600), // semibold：数值列醒目但不笨重
     };
     // HFONT 是 Copy，逐字段复制一份返回，所有权进静态缓存
-    let out = Fonts { title: f.title, section: f.section, label: f.label, value: f.value };
+    let out = Fonts {
+        title: f.title,
+        section: f.section,
+        label: f.label,
+        value: f.value,
+    };
     *g = Some((d, f));
     out
 }
@@ -164,8 +187,7 @@ fn with_surface(w: i32, h: i32, f: impl FnOnce(&mut Surface)) -> bool {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bmp = match CreateDIBSection(Some(screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-        {
+        let bmp = match CreateDIBSection(Some(screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(b) => b,
             Err(_) => {
                 let _ = ReleaseDC(None, screen);
@@ -221,7 +243,11 @@ fn fill_panel(sf: &mut Surface, op: u32) {
     let glow_cy = hf * 0.10;
     let glow_r = (wf * wf + hf * hf).sqrt() * 0.72;
     for y in 0..h {
-        let t = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
+        let t = if h > 1 {
+            y as f32 / (h - 1) as f32
+        } else {
+            0.0
+        };
         let cy = y as f32 + 0.5;
         // SAFETY: bits 指向 w*h*4 字节的 DIB，行/列索引均在界内
         let row = unsafe { sf.bits.offset(y as isize * w as isize * 4) };
@@ -233,11 +259,17 @@ fn fill_panel(sf: &mut Surface, op: u32) {
             sf.cov[(y * w + x) as usize] = (cov * 255.0) as u8;
             let p = unsafe { row.offset(x as isize * 4) };
             if cov <= 0.0 {
-                unsafe { *p.add(3) = 0; }
+                unsafe {
+                    *p.add(3) = 0;
+                }
                 continue;
             }
             // 基础渐变 + 柔光提亮
-            let (mut br, mut bg, mut bb) = (lerp(top.0, bot.0, t) as f32, lerp(top.1, bot.1, t) as f32, lerp(top.2, bot.2, t) as f32);
+            let (mut br, mut bg, mut bb) = (
+                lerp(top.0, bot.0, t) as f32,
+                lerp(top.1, bot.1, t) as f32,
+                lerp(top.2, bot.2, t) as f32,
+            );
             let gdx = x as f32 + 0.5 - glow_cx;
             let gd = ((gdx * gdx + gdy * gdy).sqrt() / glow_r).min(1.0);
             let sheen = (1.0 - gd) * (1.0 - gd) * 0.16;
@@ -268,7 +300,7 @@ fn fill_panel(sf: &mut Surface, op: u32) {
 
 /// GDI 文本会清零像素 alpha 字节：按覆盖度恢复（面板内 alpha = opacity × 覆盖度）
 fn restore_alpha(sf: &mut Surface, op: u32) {
-    let op = (op.min(255)) as u32;
+    let op = op.min(255);
     let n = (sf.w * sf.h) as usize;
     for i in 0..n {
         let c = sf.cov[i] as u32;
@@ -326,10 +358,12 @@ pub fn create(
     y: i32,
     visible: bool,
 ) -> HWND {
-    let (x, y) = clamp_to_monitor(x, y);
     unsafe {
         let d = GetDpiForSystem();
         DPI.store(if d == 0 { 96 } else { d as i32 }, Ordering::Relaxed);
+        // 钳位必须在 DPI 初始化之后：clamp_to_monitor 内部用 s(WIDTH) 算窗口宽度，
+        // 若按 96 基准钳位而窗口按真实 DPI 创建，高 DPI 屏上右边界会钳位不足导致越界。
+        let (x, y) = clamp_to_monitor(x, y);
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             windows::core::w!("WinMonOverlay"),
@@ -376,7 +410,7 @@ pub fn paint_layered(hwnd: HWND) {
         let (sections, status) = super::with_ctx(|ctx| {
             let smp = ctx.shared.latest();
             let sections = build_sections(&ctx.config.display_metrics, smp.as_ref());
-            let status = match &*ctx.shared.status.lock().unwrap() {
+            let status = match &*util::lock_recover(&ctx.shared.status) {
                 Status::Recording { .. } => ST_REC,
                 Status::Error(_) => ST_ERR,
                 Status::Idle => ST_IDLE,
@@ -394,7 +428,7 @@ pub fn paint_layered(hwnd: HWND) {
         }
 
         // 提交到窗口（预乘 alpha：AC_SRC_ALPHA）
-        let g = SURFACE.lock().unwrap();
+        let g = util::lock_recover(&SURFACE);
         let Some(sf) = g.as_ref() else { return };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -556,7 +590,8 @@ pub unsafe extern "system" fn wnd_proc(
         msg if msg == super::WM_APP_TRAY => {
             let mouse = (lparam.0 & 0xFFFF) as u32;
             if mouse == WM_LBUTTONUP {
-                super::settings::open();
+                // 左键单击托盘 = 显示/隐藏悬浮窗（与右键菜单的"显示/隐藏悬浮窗"同一逻辑）
+                super::handle_command(super::CMD_TOGGLE_OVERLAY, WPARAM(0));
             } else if mouse == WM_RBUTTONUP {
                 super::menu::show(hwnd);
             }
@@ -609,7 +644,11 @@ unsafe fn draw_dot(hdc: HDC, x: i32, y: i32, d: i32, c: COLORREF) {
 /// 文本色：按 opacity 预乘（分层窗口要求预乘 alpha，否则文字过亮发灰）
 fn text_color(r: u32, g: u32, b: u32, op: u32) -> COLORREF {
     let op = op.min(255);
-    color((r * op / 255) as u8, (g * op / 255) as u8, (b * op / 255) as u8)
+    color(
+        (r * op / 255) as u8,
+        (g * op / 255) as u8,
+        (b * op / 255) as u8,
+    )
 }
 
 /// 绘制悬浮窗内容（分组分层 + 状态点；面板背景由 fill_panel 提供）
@@ -676,7 +715,12 @@ unsafe fn draw_content(hdc: HDC, w: i32, sections: &[Section], status: u8, op: u
                 bottom: y + s(ROW_H),
             };
             let mut vtext: Vec<u16> = util::wide(&row.value);
-            DrawTextW(hdc, &mut vtext, &mut vrc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(
+                hdc,
+                &mut vtext,
+                &mut vrc,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
             y += s(ROW_H);
         }
     }
@@ -693,8 +737,8 @@ mod tests {
     fn overlay_create_relayout_paint_does_not_crash() {
         let _guard = super::super::UI_TEST_LOCK.lock().unwrap();
         unsafe {
-            let hmodule = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
-                .unwrap_or_default();
+            let hmodule =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
             let hinstance: windows::Win32::Foundation::HINSTANCE = hmodule.into();
             register(hinstance);
             *crate::ui::CTX.lock().unwrap() = Some(crate::ui::UiCtx {

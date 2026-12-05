@@ -165,7 +165,15 @@ impl Sample {
     pub fn display_value(&self, m: Metric) -> String {
         match m {
             Metric::CpuUsage => format!("{:.0}%", self.cpu_pct),
-            Metric::CpuFreq => util::format_mhz(self.cpu_freq_mhz),
+            // 读不到频率时底层填 0，不能显示成 "0.00 GHz"（误导为降频到 0）；
+            // 与 main.rs 自检输出保持一致，显示 N/A。
+            Metric::CpuFreq => {
+                if self.cpu_freq_mhz == 0 {
+                    "N/A".to_string()
+                } else {
+                    util::format_mhz(self.cpu_freq_mhz)
+                }
+            }
             Metric::CpuTemp => match self.cpu_temp_c {
                 Some(v) => format!("{:.0}°C", v),
                 None => "N/A".to_string(),
@@ -203,7 +211,12 @@ impl Sample {
     /// 磁盘类指标按磁盘的取值文本
     pub fn disk_value(&self, m: Metric, d: &DiskSample) -> String {
         match m {
-            Metric::DiskUsage => format!("{:.0}%  {:.0}/{:.0}GB", d.used_pct, d.total_gb - d.free_gb, d.total_gb),
+            Metric::DiskUsage => format!(
+                "{:.0}%  {:.0}/{:.0}GB",
+                d.used_pct,
+                d.total_gb - d.free_gb,
+                d.total_gb
+            ),
             Metric::DiskTemp => match d.temp_c {
                 Some(v) => format!("{:.0}°C", v),
                 None => "N/A".to_string(),

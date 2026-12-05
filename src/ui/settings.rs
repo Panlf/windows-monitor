@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -14,22 +15,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, DRAWITEMSTRUCT,
-    ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, SetWindowTheme,
+    InitCommonControlsEx, SetWindowTheme, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES,
+    INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    ILFree, SHBrowseForFolderW, SHGetPathFromIDListW, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-    LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
-    BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_OWNERDRAW,
-    BS_TYPEMASK, CW_USEDEFAULT, GWL_ID, GWL_STYLE, HMENU, IDC_ARROW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETTEXT,
-    WM_SETFONT, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, BS_GROUPBOX, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW,
+    GetWindowTextLengthW, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_GROUPBOX,
+    BS_OWNERDRAW, BS_TYPEMASK, CW_USEDEFAULT, GWL_ID, GWL_STYLE, HMENU, IDC_ARROW, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETTEXT, WM_SETFONT, WNDCLASSW, WS_CHILD,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, PWSTR};
 
 use crate::config::Config;
 use crate::metrics::{Metric, ALL_METRICS};
@@ -96,12 +96,24 @@ fn font() -> HFONT {
     FONT.get_or_init(|| {
         FontHandle(unsafe {
             CreateFontW(
-                -13, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                FF_DONTCARE.0 as u32, PCWSTR(util::wide("Microsoft YaHei UI").as_ptr()),
+                -13,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                FF_DONTCARE.0 as u32,
+                PCWSTR(util::wide("Microsoft YaHei UI").as_ptr()),
             )
         })
-    }).0
+    })
+    .0
 }
 
 /// 深暖灰背景（与悬浮窗深玻璃主题一致），窗口与静态文本/分组框/复选按钮共用
@@ -239,7 +251,20 @@ pub fn handle_command(cmd: u32) -> bool {
     }
 }
 
-unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: u32) -> HWND {
+// 子控件创建的薄封装，参数与 Win32 CreateWindowExW 一一对应（坐标四元组不可再合并）；
+// 调用点密集（20+ 处），拆成配置结构反而增加噪音，故允许突破默认参数数上限。
+#[allow(clippy::too_many_arguments)]
+unsafe fn child(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: u32,
+) -> HWND {
     let hinstance = GetModuleHandleW(None).unwrap_or_default();
     let cls = util::wide(class);
     let txt = util::wide(text);
@@ -260,7 +285,12 @@ unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i3
         None,
     )
     .unwrap_or_default();
-    SendMessageW(h, WM_SETFONT, Some(WPARAM(font().0 as usize)), Some(LPARAM(1)));
+    SendMessageW(
+        h,
+        WM_SETFONT,
+        Some(WPARAM(font().0 as usize)),
+        Some(LPARAM(1)),
+    );
     // 仅 BUTTON 禁用主题（复选框/普通按钮全部 owner-draw 自绘接管）；
     // EDIT 保留现代主题：带主题的编辑框内底仍遵循 WM_CTLCOLOREDIT 的深色画刷，
     // 且边框是扁平细线，视觉上不再凹陷
@@ -273,7 +303,17 @@ unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, x: i32, y: i3
 unsafe fn build_controls(parent: HWND) {
     // ---- 桌面显示指标 ----
     // 14 个指标 3 列 × 5 行（列距 138、行距 22，组内上下留白 ≥12px）
-    child(parent, "BUTTON", "桌面显示指标（显示在悬浮窗上，可多选）", BS_GROUPBOX as u32, 12, 10, 430, 148, 1);
+    child(
+        parent,
+        "BUTTON",
+        "桌面显示指标（显示在悬浮窗上，可多选）",
+        BS_GROUPBOX as u32,
+        12,
+        10,
+        430,
+        148,
+        1,
+    );
     for (i, m) in ALL_METRICS.iter().enumerate() {
         let col = (i / 5) as i32;
         let row = (i % 5) as i32;
@@ -292,7 +332,17 @@ unsafe fn build_controls(parent: HWND) {
     }
 
     // ---- 记录指标 ----
-    child(parent, "BUTTON", "记录指标（写入 CSV 的列，可多选）", BS_GROUPBOX as u32, 12, 170, 430, 148, 2);
+    child(
+        parent,
+        "BUTTON",
+        "记录指标（写入 CSV 的列，可多选）",
+        BS_GROUPBOX as u32,
+        12,
+        170,
+        430,
+        148,
+        2,
+    );
     for (i, m) in ALL_METRICS.iter().enumerate() {
         let col = (i / 5) as i32;
         let row = (i % 5) as i32;
@@ -311,30 +361,160 @@ unsafe fn build_controls(parent: HWND) {
     }
 
     // ---- 采集设置（行距放宽：标题区 32px、目录区 22px/22px、自动记录 30px） ----
-    child(parent, "BUTTON", "采集与记录设置", BS_GROUPBOX as u32, 12, 330, 430, 150, 3);
+    child(
+        parent,
+        "BUTTON",
+        "采集与记录设置",
+        BS_GROUPBOX as u32,
+        12,
+        330,
+        430,
+        150,
+        3,
+    );
     child(parent, "STATIC", "桌面刷新间隔(秒)", 0, 26, 362, 130, 18, 4);
-    child(parent, "EDIT", "", WS_TABSTOP.0, 158, 359, 70, 22, IDC_EDIT_REFRESH);
+    child(
+        parent,
+        "EDIT",
+        "",
+        WS_TABSTOP.0,
+        158,
+        359,
+        70,
+        22,
+        IDC_EDIT_REFRESH,
+    );
     child(parent, "STATIC", "记录间隔(秒)", 0, 250, 362, 90, 18, 5);
-    child(parent, "EDIT", "", WS_TABSTOP.0, 344, 359, 72, 22, IDC_EDIT_REC_INTERVAL);
-    child(parent, "STATIC", "日志目录（采集数据 CSV 与分析报告的存放位置）", 0, 26, 394, 400, 18, 6);
-    child(parent, "EDIT", "", WS_TABSTOP.0, 26, 416, 320, 22, IDC_EDIT_DIR);
+    child(
+        parent,
+        "EDIT",
+        "",
+        WS_TABSTOP.0,
+        344,
+        359,
+        72,
+        22,
+        IDC_EDIT_REC_INTERVAL,
+    );
+    child(
+        parent,
+        "STATIC",
+        "日志目录（采集数据 CSV 与分析报告的存放位置）",
+        0,
+        26,
+        394,
+        400,
+        18,
+        6,
+    );
+    child(
+        parent,
+        "EDIT",
+        "",
+        WS_TABSTOP.0,
+        26,
+        416,
+        320,
+        22,
+        IDC_EDIT_DIR,
+    );
     // 浏览按钮与左侧目录输入框垂直居中（两者中线同为 y=427）
-    child(parent, "BUTTON", "浏览...", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 354, 415, 76, 24, IDC_BTN_BROWSE);
-    child(parent, "BUTTON", "启动时自动开始记录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 26, 448, 200, 18, IDC_CHK_AUTOSTART);
+    child(
+        parent,
+        "BUTTON",
+        "浏览...",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        354,
+        415,
+        76,
+        24,
+        IDC_BTN_BROWSE,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "启动时自动开始记录",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        26,
+        448,
+        200,
+        18,
+        IDC_CHK_AUTOSTART,
+    );
 
     // ---- 动作按钮（2 行 × 3 个均匀网格：x=12/158/304，宽 138，列完全对齐） ----
-    child(parent, "BUTTON", "开始记录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 12, 496, 138, 28, super::CMD_START_RECORD);
-    child(parent, "BUTTON", "停止记录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 158, 496, 138, 28, super::CMD_STOP_RECORD);
-    child(parent, "BUTTON", "生成分析报告", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 304, 496, 138, 28, super::CMD_REPORT);
-    child(parent, "BUTTON", "打开日志目录", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 12, 534, 138, 28, super::CMD_OPEN_DIR);
-    child(parent, "BUTTON", "保存设置", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 158, 534, 138, 28, 2300);
-    child(parent, "BUTTON", "退出程序", BS_OWNERDRAW as u32 | WS_TABSTOP.0, 304, 534, 138, 28, 2301);
+    child(
+        parent,
+        "BUTTON",
+        "开始记录",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        12,
+        496,
+        138,
+        28,
+        super::CMD_START_RECORD,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "停止记录",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        158,
+        496,
+        138,
+        28,
+        super::CMD_STOP_RECORD,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "生成分析报告",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        304,
+        496,
+        138,
+        28,
+        super::CMD_REPORT,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "打开日志目录",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        12,
+        534,
+        138,
+        28,
+        super::CMD_OPEN_DIR,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "保存设置",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        158,
+        534,
+        138,
+        28,
+        2300,
+    );
+    child(
+        parent,
+        "BUTTON",
+        "退出程序",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        304,
+        534,
+        138,
+        28,
+        2301,
+    );
     child(parent, "STATIC", "", 0, 12, 574, 430, 20, IDC_STATUS);
 }
 
 /// 设置自绘复选框的勾选状态并触发重绘
 fn set_check(parent: HWND, id: u32, checked: bool) {
-    CHECKS.lock().unwrap().insert(id, checked);
+    util::lock_recover(&CHECKS).insert(id, checked);
     unsafe {
         let h = GetDlgItem(Some(parent), id as i32).unwrap_or_default();
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(h), None, false);
@@ -343,7 +523,10 @@ fn set_check(parent: HWND, id: u32, checked: bool) {
 
 /// 读取自绘复选框的勾选状态（无记录视为未勾选）
 fn get_check(id: u32) -> bool {
-    CHECKS.lock().unwrap().get(&id).copied().unwrap_or(false)
+    util::lock_recover(&CHECKS)
+        .get(&id)
+        .copied()
+        .unwrap_or(false)
 }
 
 unsafe fn get_text(parent: HWND, id: u32) -> String {
@@ -380,7 +563,11 @@ unsafe fn apply(parent: HWND) {
         let cfg = &mut ctx.config;
         cfg.display_metrics = disp;
         cfg.record_metrics = rec;
-        cfg.refresh_secs = refresh.trim().parse::<u32>().unwrap_or(cfg.refresh_secs).clamp(1, 3600);
+        cfg.refresh_secs = refresh
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(cfg.refresh_secs)
+            .clamp(1, 3600);
         cfg.record_interval_secs = interval
             .trim()
             .parse::<u32>()
@@ -449,7 +636,11 @@ unsafe fn draw_button(di: &DRAWITEMSTRUCT) {
     let focused = state & ODS_FOCUS.0 != 0;
 
     // 默认：深灰底白字（比卡片/输入框更亮一档，提示"可点"）
-    let mut bg = if pressed { color(88, 84, 80) } else { color(70, 67, 64) };
+    let mut bg = if pressed {
+        color(88, 84, 80)
+    } else {
+        color(70, 67, 64)
+    };
     let mut border = color(104, 100, 96);
     let mut fg = color(242, 240, 238);
     if disabled {
@@ -459,14 +650,15 @@ unsafe fn draw_button(di: &DRAWITEMSTRUCT) {
     }
     // 语义色只留一个：退出程序 = 破坏性操作用暗红（iOS 惯例）；
     // 其余全部统一中性深灰，避免多色混杂（2绿+1红+3灰显得杂乱）
-    match di.CtlID {
-        2301 => {
-            // 退出程序：暗红
-            bg = if pressed { color(118, 50, 46) } else { color(146, 62, 56) };
-            border = color(170, 82, 74);
-            fg = color(255, 255, 255);
-        }
-        _ => {}
+    if di.CtlID == 2301 {
+        // 退出程序：暗红
+        bg = if pressed {
+            color(118, 50, 46)
+        } else {
+            color(146, 62, 56)
+        };
+        border = color(170, 82, 74);
+        fg = color(255, 255, 255);
     }
 
     // 圆角底 + 描边
@@ -548,7 +740,14 @@ unsafe fn draw_checkbox(di: &DRAWITEMSTRUCT) {
 
     // 标签：方块右侧垂直居中
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, if disabled { color(122, 120, 118) } else { color(232, 234, 236) });
+    SetTextColor(
+        hdc,
+        if disabled {
+            color(122, 120, 118)
+        } else {
+            color(232, 234, 236)
+        },
+    );
     SelectObject(hdc, HGDIOBJ(font().0));
     let mut t = read_button_text(di.hwndItem);
     let mut tr = RECT {
@@ -566,11 +765,23 @@ unsafe fn fill_from_config(parent: HWND) {
         return;
     };
     for (i, m) in ALL_METRICS.iter().enumerate() {
-        set_check(parent, IDC_DISP_BASE + i as u32, cfg.display_metrics.contains(m));
-        set_check(parent, IDC_REC_BASE + i as u32, cfg.record_metrics.contains(m));
+        set_check(
+            parent,
+            IDC_DISP_BASE + i as u32,
+            cfg.display_metrics.contains(m),
+        );
+        set_check(
+            parent,
+            IDC_REC_BASE + i as u32,
+            cfg.record_metrics.contains(m),
+        );
     }
     set_text(parent, IDC_EDIT_REFRESH, &format!("{}", cfg.refresh_secs));
-    set_text(parent, IDC_EDIT_REC_INTERVAL, &format!("{}", cfg.record_interval_secs));
+    set_text(
+        parent,
+        IDC_EDIT_REC_INTERVAL,
+        &format!("{}", cfg.record_interval_secs),
+    );
     set_text(parent, IDC_EDIT_DIR, &cfg.record_dir);
     set_check(parent, IDC_CHK_AUTOSTART, cfg.autostart_record);
 }
@@ -579,10 +790,12 @@ unsafe fn fill_from_config(parent: HWND) {
 fn browse_dir() {
     let mut display = [0u16; 260];
     let title = util::wide("选择日志目录");
-    let mut info = BROWSEINFOW::default();
-    info.pszDisplayName = PWSTR(display.as_mut_ptr());
-    info.lpszTitle = PCWSTR(title.as_ptr());
-    info.ulFlags = BIF_RETURNONLYFSDIRS;
+    let info = BROWSEINFOW {
+        pszDisplayName: PWSTR(display.as_mut_ptr()),
+        lpszTitle: PCWSTR(title.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS,
+        ..Default::default()
+    };
     unsafe {
         let pidl = SHBrowseForFolderW(&info);
         if pidl.is_null() {
@@ -597,6 +810,8 @@ fn browse_dir() {
                 }
             });
         }
+        // SHBrowseForFolderW 返回的 PIDL 由调用方负责释放（shell 分配器）。
+        ILFree(Some(pidl));
     }
 }
 
@@ -679,25 +894,25 @@ pub(super) unsafe extern "system" fn wnd_proc(
                 set_check(hwnd, id, next);
                 LRESULT(0)
             } else {
-            match id {
-                IDC_BTN_BROWSE => {
-                    browse_dir();
-                }
-                2300 => {
-                    apply(hwnd);
-                }
-                2301 => {
-                    super::exit_app();
-                }
-                _ => {
-                    // 记录/报告等命令：先应用设置再执行
-                    if id == super::CMD_START_RECORD || id == super::CMD_STOP_RECORD {
+                match id {
+                    IDC_BTN_BROWSE => {
+                        browse_dir();
+                    }
+                    2300 => {
                         apply(hwnd);
                     }
-                    super::handle_command(id, wparam);
+                    2301 => {
+                        super::exit_app();
+                    }
+                    _ => {
+                        // 记录/报告等命令：先应用设置再执行
+                        if id == super::CMD_START_RECORD || id == super::CMD_STOP_RECORD {
+                            apply(hwnd);
+                        }
+                        super::handle_command(id, wparam);
+                    }
                 }
-            }
-            LRESULT(0)
+                LRESULT(0)
             }
         }
         WM_CLOSE => {

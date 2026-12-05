@@ -21,7 +21,9 @@ mod util;
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
@@ -58,7 +60,11 @@ fn main() {
 
     // 单实例
     let mutex = match unsafe {
-        CreateMutexW(None, false, windows::core::PCWSTR(util::wide(MUTEX_NAME).as_ptr()))
+        CreateMutexW(
+            None,
+            false,
+            windows::core::PCWSTR(util::wide(MUTEX_NAME).as_ptr()),
+        )
     } {
         Ok(h) => h,
         Err(e) => {
@@ -76,9 +82,10 @@ fn main() {
 
     let cfg = Config::load(&Config::config_path());
 
-    // 启动低优先级采样线程
+    // 启动低优先级采样线程（保留一份 Arc 供退出时请求停机）
     let shared = sampler::Shared::new(cfg.refresh_secs);
     let sampler_handle = sampler::spawn(shared.clone());
+    let shared_for_exit = shared.clone();
 
     // 界面
     let hinstance: windows::Win32::Foundation::HINSTANCE =
@@ -88,12 +95,8 @@ fn main() {
     ui::overlay::register(hinstance);
     ui::settings::register(hinstance);
 
-    let overlay_hwnd = ui::overlay::create(
-        hinstance,
-        cfg.overlay_x,
-        cfg.overlay_y,
-        cfg.overlay_visible,
-    );
+    let overlay_hwnd =
+        ui::overlay::create(hinstance, cfg.overlay_x, cfg.overlay_y, cfg.overlay_visible);
 
     *ui::CTX.lock().unwrap() = Some(UiCtx {
         shared,
@@ -150,9 +153,24 @@ fn main() {
     ui::save_config();
     util::debug_log("退出：托盘与配置收尾完成");
     ui::join_report_threads(); // 有界等待在途报告线程写完 HTML
-    // 采样线程不 join：它可能阻塞在底层驱动调用（AMD PMLog/WinRing0 ioctl），
-    // join 会把退出卡死；进程退出时由 OS 统一回收线程与句柄
-    drop(sampler_handle);
+
+    // 请求采样线程停机：唤醒其可打断休眠，让它走完收尾并释放 Collector，
+    // 触发 Ring0::Drop 停止并删除 WinRing0 内核驱动服务（否则驱动残留 =
+    // 本机任意低权限进程的本地提权入口）。
+    shared_for_exit.request_stop();
+    // 有界 join：正常路径等线程主动收尾；若仍阻塞在底层 IOCTL（AMD PMLog/
+    // WinRing0），最多等 2 秒就放弃，避免退出被永久卡死——此时由 OS 回收。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !sampler_handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if sampler_handle.is_finished() {
+        let _ = sampler_handle.join();
+        util::debug_log("退出：采样线程已收尾，Ring0 驱动已卸载");
+    } else {
+        drop(sampler_handle); // 超时放弃 join（detach），由 OS 回收
+        util::debug_log("退出：采样线程 2 秒未结束，放弃 join（可能阻塞在 IOCTL）");
+    }
     util::debug_log("退出：收尾完成");
     unsafe {
         let _ = CloseHandle(mutex);
@@ -243,7 +261,7 @@ fn is_elevated() -> bool {
 
 /// 未提权时以管理员身份重启自身
 fn try_elevate() {
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe = match std::env::current_exe() {
@@ -252,12 +270,14 @@ fn try_elevate() {
     };
     let verb = util::wide("runas");
     let file = util::wide(&exe);
-    let mut info = SHELLEXECUTEINFOW::default();
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = windows::core::PCWSTR(verb.as_ptr());
-    info.lpFile = windows::core::PCWSTR(file.as_ptr());
-    info.nShow = SW_SHOWNORMAL.0 as i32;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
     if unsafe { ShellExecuteExW(&mut info) }.is_ok() {
         // 新实例已提权启动，本实例退出
         std::process::exit(0);

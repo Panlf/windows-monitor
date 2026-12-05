@@ -3,17 +3,19 @@
 //! 温度获取顺序：
 //! 1) IOCTL_STORAGE_QUERY_PROPERTY / StorageDeviceTemperatureProperty（NVMe 与多数新盘，摄氏度）
 //! 2) ATA PASS THROUGH / SMART READ DATA（SATA 盘，温度属性 0xC2/0xBF/0xBB/0x194）
+//!
 //! 两者都需要管理员权限，失败时温度为 None（界面显示 N/A）。
 
 use std::time::{Duration, Instant};
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::Performance::PDH_HCOUNTER;
-use windows::core::PCWSTR;
 
 /// GetDriveTypeW 返回值：固定磁盘
 const DRIVE_FIXED: u32 = 3;
@@ -88,6 +90,8 @@ struct AtaPassThroughEx {
 
 /// 温度刷新周期（秒）：SMART/存储属性查询有一定开销，不必每秒都查
 const TEMP_REFRESH_SECS: u64 = 10;
+/// 磁盘枚举刷新周期（秒）：GetLogicalDriveStringsW 遍历所有盘符，插拔识别延迟与开销折中
+const ENUM_REFRESH_SECS: u64 = 60;
 
 /// 全机磁盘读/写速率（PDH 物理磁盘字节速率计数器，所有物理盘合计）
 struct IoCounters {
@@ -122,11 +126,13 @@ impl IoCounters {
 }
 
 pub struct DiskState {
-    drives: Vec<u8>,                    // 盘符字母，如 C、D
+    drives: Vec<u8>, // 盘符字母，如 C、D
     temps: Vec<Option<f32>>,
     /// 磁盘占用率/容量缓存：变化极慢，与温度同周期刷新即可，不必每秒查
     usage: Vec<(f32, f32, f32)>,
     last_temp: Option<Instant>,
+    /// 上次枚举盘符的时刻；每 60 秒一次以识别热插拔，避免每个采样周期都全量遍历
+    last_enum: Option<Instant>,
     io: Option<IoCounters>,
 }
 
@@ -147,24 +153,35 @@ impl DiskState {
             temps: Vec::new(),
             usage: Vec::new(),
             last_temp: None,
+            last_enum: None,
             io,
         }
     }
 
     /// 当前盘符列表（用于建立 CSV 磁盘列），不做全量采样
     pub fn drive_names(&self) -> Vec<String> {
-        self.drives.iter().map(|&d| (d as char).to_string()).collect()
+        self.drives
+            .iter()
+            .map(|&d| (d as char).to_string())
+            .collect()
     }
 
     /// 返回 (各磁盘状态, 全机读速率 bps, 全机写速率 bps)
     pub fn sample(&mut self) -> (Vec<DiskSample>, u64, u64) {
-        // 插拔磁盘后重新枚举（最多每 60 秒一次的成本很低）
-        let drives = enumerate_fixed_drives();
-        if drives != self.drives {
-            self.drives = drives;
-            self.temps.clear();
-            self.usage.clear();
-            self.last_temp = None;
+        // 插拔磁盘后重新枚举（最多每 60 秒一次；首次必定枚举）
+        let need_enum = match self.last_enum {
+            Some(t) => t.elapsed() >= Duration::from_secs(ENUM_REFRESH_SECS),
+            None => true,
+        };
+        if need_enum {
+            let drives = enumerate_fixed_drives();
+            if drives != self.drives {
+                self.drives = drives;
+                self.temps.clear();
+                self.usage.clear();
+                self.last_temp = None;
+            }
+            self.last_enum = Some(Instant::now());
         }
 
         let need_refresh = match self.last_temp {

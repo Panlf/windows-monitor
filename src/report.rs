@@ -4,11 +4,9 @@
 //! CSV 列格式见 recorder.rs：time + 固定指标列 + 动态 disk_<盘符>_* 列；空单元格表示无数据。
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 
-/// 本地时区偏移（分钟），在 generate 时由调用方（util::tz_offset_minutes）注入，
-/// 避免在非东八区机器上时间错位 8 小时。默认 +8 仅为无注入时的兜底。
-static TZ_OFFSET_MINUTES: AtomicI64 = AtomicI64::new(480);
+// 时区偏移通过参数在调用链中显式传递，不使用全局量：
+// 多个报告线程并发生成时，全局 Atomic 会互相覆盖导致时间显示串区。
 
 const CHART_W: i32 = 920;
 const CHART_H: i32 = 210;
@@ -48,23 +46,18 @@ struct Anomaly {
 ///
 /// `tz_offset_min` 为本地时区相对 UTC 的偏移（分钟，东八区 +480），用于把 CSV 中的
 /// Unix 时间戳转为本地时间显示。
-pub fn generate(
-    csv_path: &Path,
-    out_html: &Path,
-    tz_offset_min: i64,
-) -> Result<String, String> {
-    TZ_OFFSET_MINUTES.store(tz_offset_min, Ordering::Relaxed);
+pub fn generate(csv_path: &Path, out_html: &Path, tz_offset_min: i64) -> Result<String, String> {
     let text = std::fs::read_to_string(csv_path).map_err(|e| format!("读取 CSV 失败：{}", e))?;
     let (times, series) = parse_csv(&text)?;
     if times.is_empty() {
         return Err("采集数据为空，无法分析".to_string());
     }
     let anomalies = find_anomalies(&times, &series);
-    let html = render(&times, &series, &anomalies, csv_path);
+    let html = render(&times, &series, &anomalies, csv_path, tz_offset_min);
     std::fs::write(out_html, html).map_err(|e| format!("写入报告失败：{}", e))?;
 
-    let first = fmt_time(times[0]);
-    let last = fmt_time(times[times.len() - 1]);
+    let first = fmt_time(times[0], tz_offset_min);
+    let last = fmt_time(times[times.len() - 1], tz_offset_min);
     Ok(format!(
         "分析完成：{} 条记录（{} ~ {}），{} 个指标，{} 个异常时段",
         times.len(),
@@ -185,7 +178,11 @@ fn stats(vals: &[Option<f64>]) -> Option<(f64, f64, f64, usize)> {
 fn threshold(s: &Series) -> Option<f64> {
     match s.kind {
         Kind::Pct => Some(85.0),
-        Kind::TempC => Some(if s.label.starts_with("磁盘") { 50.0 } else { 85.0 }),
+        Kind::TempC => Some(if s.label.starts_with("磁盘") {
+            50.0
+        } else {
+            85.0
+        }),
         _ => None,
     }
 }
@@ -238,7 +235,13 @@ fn find_anomalies(times: &[i64], series: &[Series]) -> Vec<Anomaly> {
 
 // ---------------------------------------------------------------- HTML 渲染
 
-fn render(times: &[i64], series: &[Series], anomalies: &[Anomaly], csv_path: &Path) -> String {
+fn render(
+    times: &[i64],
+    series: &[Series],
+    anomalies: &[Anomaly],
+    csv_path: &Path,
+    tz_offset_min: i64,
+) -> String {
     let t0 = times[0];
     let t1 = times[times.len() - 1];
     let dur = (t1 - t0).max(0);
@@ -260,8 +263,8 @@ fn render(times: &[i64], series: &[Series], anomalies: &[Anomaly], csv_path: &Pa
     h.push_str(&format!("<span>数据文件：{}</span>", esc(&file_name)));
     h.push_str(&format!(
         "<span>时段：{} ~ {}（{}）</span>",
-        fmt_time(t0),
-        fmt_time(t1),
+        fmt_time(t0, tz_offset_min),
+        fmt_time(t1, tz_offset_min),
         fmt_dur(dur)
     ));
     h.push_str(&format!(
@@ -297,7 +300,7 @@ fn render(times: &[i64], series: &[Series], anomalies: &[Anomaly], csv_path: &Pa
     for s in series {
         h.push_str("<section class=\"chart\">");
         h.push_str(&format!("<h3>{}</h3>", esc(&s.label)));
-        h.push_str(&chart_svg(s, times));
+        h.push_str(&chart_svg(s, times, tz_offset_min));
         h.push_str("</section>");
     }
 
@@ -311,8 +314,8 @@ fn render(times: &[i64], series: &[Series], anomalies: &[Anomaly], csv_path: &Pa
             h.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"peak\">{}</td><td>{}</td></tr>",
                 esc(&a.label),
-                fmt_time(a.start),
-                fmt_time(a.end),
+                fmt_time(a.start, tz_offset_min),
+                fmt_time(a.end, tz_offset_min),
                 fmt_dur((a.end - a.start).max(0)),
                 fmt_val(a.kind, a.peak),
                 a.samples
@@ -350,14 +353,20 @@ fn conclusions(times: &[i64], series: &[Series], anomalies: &[Anomaly]) -> Vec<S
                     p95
                 ));
             } else {
-                out.push(format!("CPU 负载整体平稳（均值 {:.0}%，最大 {:.0}%）。", mean, max));
+                out.push(format!(
+                    "CPU 负载整体平稳（均值 {:.0}%，最大 {:.0}%）。",
+                    mean, max
+                ));
             }
         }
     }
     if let Some(s) = find("CPU 温度") {
         if let Some((_, _, max, _)) = stats(&s.vals) {
             if max >= 90.0 {
-                out.push(format!("CPU 温度峰值达 {:.0}°C，已接近过热降频区间，建议检查散热。", max));
+                out.push(format!(
+                    "CPU 温度峰值达 {:.0}°C，已接近过热降频区间，建议检查散热。",
+                    max
+                ));
             } else if max >= 80.0 {
                 out.push(format!("CPU 温度峰值 {:.0}°C，处于偏高但可接受范围。", max));
             }
@@ -396,14 +405,20 @@ fn conclusions(times: &[i64], series: &[Series], anomalies: &[Anomaly]) -> Vec<S
         if s.label.starts_with("磁盘 ") && s.label.ends_with("占用率") {
             if let Some((_, _, max, _)) = stats(&s.vals) {
                 if max >= 90.0 {
-                    out.push(format!("{} 峰值 {:.0}%，磁盘空间将满，建议清理或扩容。", s.label, max));
+                    out.push(format!(
+                        "{} 峰值 {:.0}%，磁盘空间将满，建议清理或扩容。",
+                        s.label, max
+                    ));
                 }
             }
         }
         if s.label.starts_with("磁盘 ") && s.label.ends_with("温度") {
             if let Some((_, _, max, _)) = stats(&s.vals) {
                 if max >= 55.0 {
-                    out.push(format!("{} 峰值 {:.0}°C，偏高，注意硬盘散热。", s.label, max));
+                    out.push(format!(
+                        "{} 峰值 {:.0}°C，偏高，注意硬盘散热。",
+                        s.label, max
+                    ));
                 }
             }
         }
@@ -436,10 +451,10 @@ fn conclusions(times: &[i64], series: &[Series], anomalies: &[Anomaly]) -> Vec<S
 
 // ---------------------------------------------------------------- SVG 图表
 
-fn chart_svg(s: &Series, times: &[i64]) -> String {
+fn chart_svg(s: &Series, times: &[i64], tz_offset_min: i64) -> String {
     let n = times.len();
     // 降采样：每桶取最大值保留尖峰；空桶断线
-    let bucket = (n + MAX_POINTS - 1) / MAX_POINTS;
+    let bucket = n.div_ceil(MAX_POINTS);
     let mut pts: Vec<(f64, bool)> = Vec::new(); // (值, 是否新起点)
     let mut seg_t: Vec<i64> = Vec::new();
     let mut i = 0;
@@ -529,20 +544,26 @@ fn chart_svg(s: &Series, times: &[i64]) -> String {
         prev_x = x;
     }
     area.push_str(&format!("L{:.1} {:.1} Z", prev_x, mapy(ymin)));
-    svg.push_str(&format!("<path d=\"{}\" class=\"area\" fill=\"{}\" fill-opacity=\"0.16\"/>", area, color));
-    svg.push_str(&format!("<path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.6\"/>", line, color));
+    svg.push_str(&format!(
+        "<path d=\"{}\" class=\"area\" fill=\"{}\" fill-opacity=\"0.16\"/>",
+        area, color
+    ));
+    svg.push_str(&format!(
+        "<path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.6\"/>",
+        line, color
+    ));
     // X 轴时间
     svg.push_str(&format!(
         "<text x=\"{:.1}\" y=\"{}\" class=\"tick\">{}</text>",
         PAD_L,
         CHART_H - 8,
-        esc(&fmt_time_short(seg_t[0]))
+        esc(&fmt_time_short(seg_t[0], tz_offset_min))
     ));
     svg.push_str(&format!(
         "<text x=\"{:.1}\" y=\"{}\" class=\"tick\" text-anchor=\"end\">{}</text>",
         CHART_W as f64 - PAD_R,
         CHART_H - 8,
-        esc(&fmt_time_short(seg_t[seg_t.len() - 1]))
+        esc(&fmt_time_short(seg_t[seg_t.len() - 1], tz_offset_min))
     ));
     svg.push_str("</svg>");
     svg
@@ -568,13 +589,14 @@ fn fmt_val(kind: Kind, v: f64) -> String {
         Kind::FreqMhz => format!("{:.0} MHz", v),
         Kind::MemGb => format!("{:.2} GB", v),
         Kind::NetBps => {
-            let bytes = v / 8.0;
-            if bytes >= 1024.0 * 1024.0 {
-                format!("{:.2} MB/s", bytes / 1024.0 / 1024.0)
-            } else if bytes >= 1024.0 {
-                format!("{:.1} KB/s", bytes / 1024.0)
+            // CSV 中 *_bps 列存的是字节/秒（net.rs 用 InOctets 字节差、disk.rs 用
+            // Disk Read Bytes/sec），不能再除 8 当比特换算，否则显示偏小 8 倍。
+            if v >= 1024.0 * 1024.0 {
+                format!("{:.2} MB/s", v / 1024.0 / 1024.0)
+            } else if v >= 1024.0 {
+                format!("{:.1} KB/s", v / 1024.0)
             } else {
-                format!("{:.0} B/s", bytes)
+                format!("{:.0} B/s", v)
             }
         }
         Kind::Num => format!("{:.1}", v),
@@ -604,9 +626,9 @@ fn fmt_dur(secs: i64) -> String {
 }
 
 /// Unix 时间戳 → 本地 "YYYY-MM-DD HH:MM:SS"
-fn fmt_time(t: i64) -> String {
+fn fmt_time(t: i64, tz_offset_min: i64) -> String {
     // 饱和运算：CSV 的 time 列可被手工编辑成任意大数，防止溢出 panic
-    let offset = TZ_OFFSET_MINUTES.load(Ordering::Relaxed).saturating_mul(60);
+    let offset = tz_offset_min.saturating_mul(60);
     let secs = t.saturating_add(offset);
     let days = secs.div_euclid(86400);
     let tod = secs.rem_euclid(86400);
@@ -622,10 +644,11 @@ fn fmt_time(t: i64) -> String {
     )
 }
 
-fn fmt_time_short(t: i64) -> String {
-    let s = fmt_time(t);
-    // 年份超 4 位（异常大时间戳）时按原样返回，避免切片越界 panic
-    if s.len() >= 19 {
+fn fmt_time_short(t: i64, tz_offset_min: i64) -> String {
+    let s = fmt_time(t, tz_offset_min);
+    // 只有标准 "YYYY-MM-DD HH:MM:SS"（19 字节）才能按下标切出 MM-DD HH:MM。
+    // 年份超过 4 位（如 5 位年份 len=20）时按原样返回，避免错位切片或越界 panic。
+    if s.len() == 19 {
         s[5..16].to_string() // MM-DD HH:MM
     } else {
         s
@@ -636,7 +659,7 @@ fn fmt_time_short(t: i64) -> String {
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as i64;
+    let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
@@ -721,5 +744,24 @@ mod tests {
         assert!(out.contains("<svg"));
         assert!(out.contains("结论与建议"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 回归测试：CSV 的 *_bps 列是字节/秒（net.rs 用 InOctets 字节差、disk.rs 用
+    /// Disk Read Bytes/sec），fmt_val 不得再除 8 当比特换算。
+    #[test]
+    fn net_bps_is_bytes_per_second() {
+        assert_eq!(fmt_val(Kind::NetBps, 10.0 * 1024.0 * 1024.0), "10.00 MB/s");
+        assert_eq!(fmt_val(Kind::NetBps, 512.0 * 1024.0), "512.0 KB/s");
+        assert_eq!(fmt_val(Kind::NetBps, 100.0), "100 B/s");
+    }
+
+    /// 回归测试：5 位年份（异常大时间戳）时 fmt_time_short 应原样返回，
+    /// 不能按固定下标切出错位的 "MM-DD HH:M"。
+    #[test]
+    fn fmt_time_short_rejects_long_year() {
+        let t = 300_000_000_000i64; // 约公元 1.1 万年，年份 5 位
+        let full = fmt_time(t, 0);
+        assert!(full.len() > 19, "测试时间戳应产生 5 位年份");
+        assert_eq!(fmt_time_short(t, 0), full);
     }
 }

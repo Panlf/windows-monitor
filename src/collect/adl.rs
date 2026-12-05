@@ -5,9 +5,9 @@
 //! ADL2_New_QueryPMLogData_Get（PMLog，核显/APU 走这里，传感器 GFX/EDGE/SOC）。
 //! 实现参考 LibreHardwareMonitor 的 AtiAdlxx / AmdGpu。
 
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
-use windows::core::{PCSTR, PCWSTR};
 
 use crate::util;
 
@@ -39,12 +39,12 @@ extern "C" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
             if h.is_invalid() {
                 return 0usize;
             }
-            GetProcAddress(h, PCSTR(b"malloc\0".as_ptr())) as usize
+            GetProcAddress(h, PCSTR(c"malloc".as_ptr().cast::<u8>())) as usize
         });
         if addr == 0 {
             return core::ptr::null_mut();
         }
-        let f: MallocFn = std::mem::transmute(addr);
+        let f: MallocFn = std::mem::transmute::<usize, MallocFn>(addr);
         f(size as usize)
     }
 }
@@ -166,7 +166,7 @@ impl Adl {
                 }
             };
             let create: FnMainCreate = match get("ADL2_Main_Control_Create") {
-                Some(f) => std::mem::transmute(f),
+                Some(f) => std::mem::transmute::<usize, FnMainCreate>(f),
                 None => {
                     util::debug_log("ADL: ADL2_Main_Control_Create 导出缺失");
                     let _ = FreeLibrary(module);
@@ -184,9 +184,10 @@ impl Adl {
                 let _ = FreeLibrary(module);
                 return None;
             }
-            let destroy: FnMainDestroy = std::mem::transmute(get("ADL2_Main_Control_Destroy")?);
+            let destroy: FnMainDestroy =
+                std::mem::transmute::<usize, FnMainDestroy>(get("ADL2_Main_Control_Destroy")?);
             let num_adapters: FnNumAdapters = match get("ADL2_Adapter_NumberOfAdapters_Get") {
-                Some(f) => std::mem::transmute(f),
+                Some(f) => std::mem::transmute::<usize, FnNumAdapters>(f),
                 None => {
                     util::debug_log("ADL: ADL2_Adapter_NumberOfAdapters_Get 缺失");
                     let _ = destroy(context);
@@ -197,10 +198,7 @@ impl Adl {
             let mut count: i32 = 0;
             let arc_ret = num_adapters(context, &mut count);
             if arc_ret != 0 || count <= 0 {
-                util::debug_log(&format!(
-                    "ADL: 适配器计数 返回 {}，数量 {}",
-                    arc_ret, count
-                ));
+                util::debug_log(&format!("ADL: 适配器计数 返回 {}，数量 {}", arc_ret, count));
                 let _ = destroy(context);
                 let _ = FreeLibrary(module);
                 return None;
@@ -208,7 +206,7 @@ impl Adl {
             util::debug_log(&format!("ADL: 检测到 {} 个适配器", count));
 
             let temp_get: FnTempGet = match get("ADL2_Overdrive5_Temperature_Get") {
-                Some(f) => std::mem::transmute(f),
+                Some(f) => std::mem::transmute::<usize, FnTempGet>(f),
                 None => {
                     util::debug_log("ADL: ADL2_Overdrive5_Temperature_Get 导出缺失");
                     let _ = destroy(context);
@@ -217,7 +215,7 @@ impl Adl {
                 }
             };
             let activity_get: FnActivityGet = match get("ADL2_Overdrive5_CurrentActivity_Get") {
-                Some(f) => std::mem::transmute(f),
+                Some(f) => std::mem::transmute::<usize, FnActivityGet>(f),
                 None => {
                     util::debug_log("ADL: ADL2_Overdrive5_CurrentActivity_Get 导出缺失");
                     let _ = destroy(context);
@@ -226,8 +224,8 @@ impl Adl {
                 }
             };
             // PMLog 查询：核显/APU 温度的来源（老驱动可能没有该导出）
-            let pmlog_query: Option<FnPmLogQuery> =
-                get("ADL2_New_QueryPMLogData_Get").map(|f| std::mem::transmute(f));
+            let pmlog_query: Option<FnPmLogQuery> = get("ADL2_New_QueryPMLogData_Get")
+                .map(|f| std::mem::transmute::<usize, FnPmLogQuery>(f));
             if pmlog_query.is_none() {
                 util::debug_log("ADL: ADL2_New_QueryPMLogData_Get 缺失，核显温度不可用");
             }

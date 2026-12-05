@@ -8,8 +8,8 @@ pub mod tray;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HWND, WPARAM};
-use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
+use windows::Win32::Foundation::{CloseHandle, HWND, WPARAM};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
 };
@@ -56,7 +56,8 @@ pub fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
         LoadIconW, LoadImageW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
     };
     unsafe {
-        let exe: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let exe: windows::Win32::Foundation::HINSTANCE =
+            GetModuleHandleW(None).unwrap_or_default().into();
         match LoadImageW(
             Some(exe),
             windows::core::PCWSTR(1 as _),
@@ -82,7 +83,8 @@ pub fn with_ctx<R>(f: impl FnOnce(&mut UiCtx) -> R) -> Option<R> {
         Ok(mut g) => g.as_mut().map(f),
         Err(_) => {
             // 只记一次，避免刷屏
-            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 util::debug_log("UI: with_ctx 发生重入，已跳过本次操作以避免死锁");
             }
@@ -92,12 +94,15 @@ pub fn with_ctx<R>(f: impl FnOnce(&mut UiCtx) -> R) -> Option<R> {
 }
 
 pub fn save_config() {
-    with_ctx(|ctx| {
-        let path = Config::config_path();
-        if let Err(e) = ctx.config.save(&path) {
-            msg_error(&e);
-        }
-    });
+    // 保存本身在锁内做；错误弹窗（模态消息循环）必须放到锁外——
+    // with_ctx 的约定就是持锁期间不得调用会派发消息的 API。
+    let err = match with_ctx(|ctx| ctx.config.save(&Config::config_path())) {
+        Some(Err(e)) => Some(e),
+        _ => None,
+    };
+    if let Some(e) = err {
+        msg_error(&e);
+    }
 }
 
 pub fn msg_info(text: &str) {
@@ -126,15 +131,21 @@ pub fn msg_error(text: &str) {
 pub fn shell_open(path: &str) {
     let verb = util::wide("open");
     let file = util::wide(path);
-    let mut info = SHELLEXECUTEINFOW::default();
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = windows::core::PCWSTR(verb.as_ptr());
-    info.lpFile = windows::core::PCWSTR(file.as_ptr());
-    info.nShow = SW_SHOWNORMAL.0 as i32;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
     unsafe {
         if ShellExecuteExW(&mut info).is_err() {
             msg_error(&format!("无法打开：{}", path));
+        } else {
+            // SEE_MASK_NOCLOSEPROCESS 让系统把子进程句柄交还给调用方，
+            // 不用则必须关闭，否则每次打开日志/浏览器都泄漏一个进程句柄。
+            let _ = CloseHandle(info.hProcess);
         }
     }
 }
@@ -175,7 +186,11 @@ pub fn generate_report() {
         match crate::report::generate(&csv, &out, offset) {
             Ok(summary) => {
                 shell_open(&out.to_string_lossy());
-                msg_info(&format!("{}\n\n报告文件：{}", summary, out.to_string_lossy()));
+                msg_info(&format!(
+                    "{}\n\n报告文件：{}",
+                    summary,
+                    out.to_string_lossy()
+                ));
             }
             Err(e) => msg_error(&format!("生成分析报告失败：{}", e)),
         }
@@ -189,7 +204,9 @@ pub fn generate_report() {
 /// 退出前等待在途报告线程结束：最多等 3 秒，超时放弃（detach），
 /// 防止报告线程卡在 MessageBox/浏览器拉起等用户交互上把退出永久阻塞
 pub fn join_report_threads() {
-    let Ok(mut list) = REPORT_THREADS.lock() else { return };
+    let Ok(mut list) = REPORT_THREADS.lock() else {
+        return;
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     for h in list.drain(..) {
         loop {
@@ -219,7 +236,9 @@ pub fn exit_app() {
     util::debug_log("退出：开始（保存配置）");
     save_config();
     with_ctx(|ctx| {
-        ctx.shared.running.store(false, std::sync::atomic::Ordering::Relaxed);
+        ctx.shared
+            .running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     });
     util::debug_log("退出：采样停止标记已设置，发送 WM_QUIT");
     unsafe {
@@ -292,8 +311,8 @@ mod tests {
     fn settings_open_does_not_deadlock() {
         let _guard = UI_TEST_LOCK.lock().unwrap();
         unsafe {
-            let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
-                .unwrap_or_default();
+            let hinstance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
             settings::register(hinstance.into());
         }
         *CTX.lock().unwrap() = Some(UiCtx {
@@ -326,4 +345,3 @@ mod tests {
         assert_eq!(outer.flatten(), None, "重入调用应降级返回 None");
     }
 }
-

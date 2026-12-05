@@ -6,29 +6,26 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, CLIP_DEFAULT_PRECIS,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
-    HBITMAP, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, TRANSPARENT,
+    HBITMAP, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WM_COMMAND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, IDC_ARROW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_COMMAND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
-use windows::core::PCWSTR;
 
 use crate::util;
 
@@ -65,6 +62,9 @@ static HOVER: AtomicI32 = AtomicI32::new(-1);
 static FONT: Mutex<Option<(i32, FontCell)>> = Mutex::new(None);
 /// TrackMouseEvent 的 leave 通知是一次性的：鼠标离开后必须重置，下次进入再注册
 static MOUSE_TRACKED: AtomicI32 = AtomicI32::new(0);
+/// 当前菜单所在显示器的 DPI。必须是模块级单一变量：
+/// 若定义在两个函数体内，同名 static 其实是两个独立存储，set_dpi 写入的值 s() 永远读不到。
+static DPI: AtomicI32 = AtomicI32::new(96);
 
 // ---- 分层表面：32bpp 顶层向下 DIB（预乘 alpha） ----
 
@@ -82,22 +82,23 @@ static SURFACE: Mutex<Option<Surface>> = Mutex::new(None);
 
 fn dpi_of(hwnd: HWND) -> i32 {
     let d = unsafe { GetDpiForWindow(hwnd) };
-    if d == 0 { 96 } else { d as i32 }
+    if d == 0 {
+        96
+    } else {
+        d as i32
+    }
 }
 
 fn s(v: i32) -> i32 {
-    static DPI: AtomicI32 = AtomicI32::new(96);
     v * DPI.load(Ordering::Relaxed) / 96
 }
 
 fn set_dpi(hwnd: HWND) {
-    let d = dpi_of(hwnd);
-    static DPI: AtomicI32 = AtomicI32::new(96);
-    DPI.store(d, Ordering::Relaxed);
+    DPI.store(dpi_of(hwnd), Ordering::Relaxed);
 }
 
 fn font() -> HFONT {
-    let mut g = FONT.lock().unwrap();
+    let mut g = util::lock_recover(&FONT);
     let d = dpi_of(menu_hwnd());
     if let Some((cached, f)) = g.as_ref() {
         if *cached == d {
@@ -106,10 +107,20 @@ fn font() -> HFONT {
     }
     let h = unsafe {
         CreateFontW(
-            -14 * d / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-            DEFAULT_CHARSET, windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-            FF_DONTCARE.0 as u32, PCWSTR(util::wide("Microsoft YaHei UI").as_ptr()),
+            -14 * d / 96,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            FF_DONTCARE.0 as u32,
+            PCWSTR(util::wide("Microsoft YaHei UI").as_ptr()),
         )
     };
     if let Some((_, old)) = g.replace((d, FontCell(h))) {
@@ -121,7 +132,10 @@ fn font() -> HFONT {
 }
 
 fn menu_hwnd() -> HWND {
-    MENU_HWND.get_or_init(|| Cell(HWND::default())).0
+    // 只读 get：绝不能在这里 get_or_init 占位。
+    // OnceLock 一旦被初始化，ensure_window() 里的 set(Cell(h)) 会永远失败（返回值此前被 _ 丢弃），
+    // 导致句柄永远是空 → 每次右键都新建窗口（无限增长）、close() 拿不到句柄（菜单不消失）。
+    MENU_HWND.get().map(|c| c.0).unwrap_or_default()
 }
 
 /// 圆角矩形有向距离场（负值在内部），用于逐像素抗锯齿覆盖度
@@ -162,7 +176,7 @@ fn menu_size(items: &[Item]) -> (i32, i32) {
 
 /// 整幅重绘：深玻璃渐变 + 圆角覆盖度 + hover 高亮 + 分隔线 + 文本，最后 ULW 提交
 fn render(hwnd: HWND) {
-    let items = ITEMS.lock().unwrap().clone();
+    let items = util::lock_recover(&ITEMS).clone();
     let (w, h) = {
         let mut rc = RECT::default();
         if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc) }.is_err()
@@ -187,7 +201,11 @@ fn render(hwnd: HWND) {
         let opf = MENU_OP as f32 / 255.0;
         let sheen_max = 0.10;
         for y in 0..h {
-            let t = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
+            let t = if h > 1 {
+                y as f32 / (h - 1) as f32
+            } else {
+                0.0
+            };
             let cy = y as f32 + 0.5;
             // SAFETY: bits 指向 w*h*4 字节的 DIB，行索引均在界内
             let row = unsafe { sf.bits.offset(y as isize * w as isize * 4) };
@@ -197,7 +215,9 @@ fn render(hwnd: HWND) {
                 sf.cov[(y * w + x) as usize] = (cov * 255.0) as u8;
                 let p = unsafe { row.offset(x as isize * 4) };
                 if cov <= 0.0 {
-                    unsafe { *p.add(3) = 0; }
+                    unsafe {
+                        *p.add(3) = 0;
+                    }
                     continue;
                 }
                 // 基础渐变 + 顶部柔光（与悬浮窗同款，强度略收）
@@ -219,7 +239,7 @@ fn render(hwnd: HWND) {
 
                 // hover 圆角高亮块（白色 12%）/ 分隔线（白色 30%）
                 let mut extra = 0.0f32;
-                if let Some(idx) = usize::try_from(hover).ok() {
+                if let Ok(idx) = usize::try_from(hover) {
                     if let Some(&(y0, y1)) = rects.get(idx) {
                         if !items[idx].sep {
                             let hr = s(ROUND_R - 3) as f32; // hover 圆角
@@ -307,7 +327,7 @@ fn render(hwnd: HWND) {
     }
 
     // ---- ULW 提交 ----
-    let g = SURFACE.lock().unwrap();
+    let g = util::lock_recover(&SURFACE);
     let Some(sf) = g.as_ref() else { return };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
@@ -406,12 +426,12 @@ fn close() {
 }
 
 fn activate(idx: usize) {
-    let id = ITEMS.lock().unwrap().get(idx).map(|it| it.id);
+    let id = util::lock_recover(&ITEMS).get(idx).map(|it| it.id);
     util::debug_log(&format!("菜单：点击项 idx={} id={:?}", idx, id));
     close();
     if let Some(id) = id {
         if id != 0 {
-            let owner = OWNER.lock().unwrap().as_ref().map(|c| c.0);
+            let owner = util::lock_recover(&OWNER).as_ref().map(|c| c.0);
             if let Some(ow) = owner {
                 unsafe {
                     let _ = PostMessageW(Some(ow), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
@@ -424,41 +444,77 @@ fn activate(idx: usize) {
 /// 弹出菜单（在鼠标位置，底部对齐光标；位置钳回工作区内）
 pub(crate) fn show(owner: HWND) {
     let rec = super::with_ctx(|ctx| {
-        matches!(*ctx.shared.status.lock().unwrap(), crate::sampler::Status::Recording { .. })
+        matches!(
+            *util::lock_recover(&ctx.shared.status),
+            crate::sampler::Status::Recording { .. }
+        )
     })
     .unwrap_or(false);
     let visible_now = super::with_ctx(|ctx| ctx.config.overlay_visible).unwrap_or(true);
 
-    let mut items: Vec<Item> = vec![
-        Item { id: super::CMD_SETTINGS, text: "设置(&S)".into(), sep: false },
+    let items: Vec<Item> = vec![
+        Item {
+            id: super::CMD_SETTINGS,
+            text: "设置(&S)".into(),
+            sep: false,
+        },
         Item {
             id: super::CMD_TOGGLE_OVERLAY,
-            text: if visible_now { "隐藏悬浮窗(&H)".into() } else { "显示悬浮窗(&H)".into() },
+            text: if visible_now {
+                "隐藏悬浮窗(&H)".into()
+            } else {
+                "显示悬浮窗(&H)".into()
+            },
             sep: false,
         },
-        Item { id: 0, text: String::new(), sep: true },
         Item {
-            id: if rec { super::CMD_STOP_RECORD } else { super::CMD_START_RECORD },
-            text: if rec { "停止记录(&T)".into() } else { "开始记录(&R)".into() },
+            id: 0,
+            text: String::new(),
+            sep: true,
+        },
+        Item {
+            id: if rec {
+                super::CMD_STOP_RECORD
+            } else {
+                super::CMD_START_RECORD
+            },
+            text: if rec {
+                "停止记录(&T)".into()
+            } else {
+                "开始记录(&R)".into()
+            },
             sep: false,
         },
-        Item { id: super::CMD_REPORT, text: "生成分析报告(&G)".into(), sep: false },
-        Item { id: super::CMD_OPEN_DIR, text: "打开日志目录(&O)".into(), sep: false },
-        Item { id: 0, text: String::new(), sep: true },
-        Item { id: super::CMD_EXIT, text: "退出(&X)".into(), sep: false },
+        Item {
+            id: super::CMD_REPORT,
+            text: "生成分析报告(&G)".into(),
+            sep: false,
+        },
+        Item {
+            id: super::CMD_OPEN_DIR,
+            text: "打开日志目录(&O)".into(),
+            sep: false,
+        },
+        Item {
+            id: 0,
+            text: String::new(),
+            sep: true,
+        },
+        Item {
+            id: super::CMD_EXIT,
+            text: "退出(&X)".into(),
+            sep: false,
+        },
     ];
-    // 首项是分隔线时去掉（视觉冗余）
-    if items.first().map(|i| i.sep).unwrap_or(false) {
-        items.remove(0);
-    }
-    *ITEMS.lock().unwrap() = items;
-    *OWNER.lock().unwrap() = Some(Cell(owner));
+    // 首项恒为 CMD_SETTINGS（非分隔线），无需再做"首项分隔线"去除判断。
+    *util::lock_recover(&ITEMS) = items;
+    *util::lock_recover(&OWNER) = Some(Cell(owner));
     HOVER.store(-1, Ordering::Relaxed);
 
     unsafe {
         let h = ensure_window();
         set_dpi(h);
-        let (w, hgt) = menu_size(&ITEMS.lock().unwrap());
+        let (w, hgt) = menu_size(&util::lock_recover(&ITEMS));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // 底部对齐光标（菜单在光标上方），钳回最近显示器工作区
@@ -476,15 +532,7 @@ pub(crate) fn show(owner: HWND) {
                 y = (pt.y + 4).min(rc.bottom - hgt); // 放不下就挪到光标下方
             }
         }
-        let _ = SetWindowPos(
-            h,
-            None,
-            x,
-            y,
-            w,
-            hgt,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        let _ = SetWindowPos(h, None, x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
         render(h);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         // 借焦点收 outside-click：菜单失焦即关闭
@@ -544,7 +592,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             // 客户区坐标 → 项索引
             let y = (lparam.0 >> 16) as i32 as i16 as i32;
-            let idx = hit_item(&ITEMS.lock().unwrap(), y).map(|i| i as i32).unwrap_or(-1);
+            let idx = hit_item(&util::lock_recover(&ITEMS), y)
+                .map(|i| i as i32)
+                .unwrap_or(-1);
             if HOVER.swap(idx, Ordering::Relaxed) != idx {
                 render(hwnd);
             }
@@ -569,7 +619,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let y = (lparam.0 >> 16) as i32 as i16 as i32;
-            if let Some(idx) = hit_item(&ITEMS.lock().unwrap(), y) {
+            // 先取出命中项并让 ITEMS 锁的 guard 在本语句结束就释放：
+            // if let 临时值会活到整个分支末尾，activate() 内部也要锁 ITEMS，
+            // 同一线程重入不可重入的 Mutex 会直接死锁（表现为点菜单卡死）。
+            let hit = hit_item(&util::lock_recover(&ITEMS), y);
+            if let Some(idx) = hit {
                 activate(idx);
             } else {
                 close();
@@ -593,11 +647,19 @@ unsafe extern "system" fn wnd_proc(
                     LRESULT(0)
                 }
                 38 | 40 => {
-                    let items = ITEMS.lock().unwrap();
+                    let items = util::lock_recover(&ITEMS);
                     let n = items.len() as i32;
                     let cur = HOVER.load(Ordering::Relaxed);
                     let dir = if wparam.0 as u16 == 38 { -1 } else { 1 };
-                    let mut next = if cur < 0 { if dir > 0 { 0 } else { n - 1 } } else { cur + dir };
+                    let mut next = if cur < 0 {
+                        if dir > 0 {
+                            0
+                        } else {
+                            n - 1
+                        }
+                    } else {
+                        cur + dir
+                    };
                     // 跳过分隔线
                     while (0..n).contains(&next) && items[next as usize].sep {
                         next += dir;

@@ -75,6 +75,15 @@ pub fn tz_offset_minutes(at_ts: i64) -> i64 {
     }
 }
 
+/// 加锁的毒化恢复版本。
+///
+/// Mutex 持有者 panic 后锁会进入毒化状态，`.unwrap()` 会让所有后续访问者连锁 panic
+/// （采样线程一处异常 → UI 线程全部崩溃）。本程序的状态锁数据一致性由各调用点保证，
+/// 毒化后取回内部数据继续用，代价远小于整个界面崩溃。
+pub fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// String -> 以 \0 结尾的 UTF-16 缓冲
 pub fn wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

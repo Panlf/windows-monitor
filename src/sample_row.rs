@@ -38,7 +38,11 @@ impl Row {
                             rows.push(Row {
                                 label,
                                 value: s.disk_value(m, d),
-                                pct: if m == Metric::DiskUsage { Some(d.used_pct) } else { None },
+                                pct: if m == Metric::DiskUsage {
+                                    Some(d.used_pct)
+                                } else {
+                                    None
+                                },
                             });
                         }
                     } else {

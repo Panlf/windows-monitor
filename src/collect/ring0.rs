@@ -8,17 +8,17 @@
 //! 首次使用时释放到 exe 同目录，注册为内核驱动服务后打开设备。
 //! 设备名固定为 WinRing0_1_2_0（驱动二进制内部创建的名字，与 LHM 一致）。
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_SERVICE_ALREADY_RUNNING};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, StartServiceW, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
-    SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-    SERVICE_KERNEL_DRIVER, SERVICE_STATUS,
+    OpenServiceW, StartServiceW, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER,
+    SERVICE_STATUS,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
 /// 内嵌驱动（来自 LibreHardwareMonitor v0.9.4 资源，SHA256
 /// 11bd2c9f9e2397c9a16e0990e4ed2cf0679498fe0fd418a3dfdac60b5c160ee5）
@@ -30,10 +30,8 @@ const DEVICE_PATH: &str = "\\\\.\\WinRing0_1_2_0";
 // OpenLibSys OLS 驱动的 IOCTL 码：CTL_CODE(40000, func, access)
 // = (40000 << 16) | (access << 14) | (func << 2) | METHOD_BUFFERED
 const IOCTL_OLS_READ_MSR: u32 = (40000 << 16) | (0x821 << 2); // 0x9C402084
-const IOCTL_OLS_READ_PCI_CONFIG: u32 =
-    (40000 << 16) | (1 << 14) | (0x851 << 2); // 0x9C406144
-const IOCTL_OLS_WRITE_PCI_CONFIG: u32 =
-    (40000 << 16) | (2 << 14) | (0x852 << 2); // 0x9C40A148
+const IOCTL_OLS_READ_PCI_CONFIG: u32 = (40000 << 16) | (1 << 14) | (0x851 << 2); // 0x9C406144
+const IOCTL_OLS_WRITE_PCI_CONFIG: u32 = (40000 << 16) | (2 << 14) | (0x852 << 2); // 0x9C40A148
 
 #[repr(C)]
 struct ReadPciIn {
@@ -111,7 +109,11 @@ impl Ring0 {
                 .map_err(|e| format!("OpenSCManager 失败（需管理员权限）: {e}"))?;
 
             // 先清掉同名旧服务，保证 ImagePath 指向本次释放的驱动文件
-            if let Ok(old) = OpenServiceW(mgr, PCWSTR(wide(&service_name).as_ptr()), SERVICE_ALL_ACCESS) {
+            if let Ok(old) = OpenServiceW(
+                mgr,
+                PCWSTR(wide(&service_name).as_ptr()),
+                SERVICE_ALL_ACCESS,
+            ) {
                 let mut st = SERVICE_STATUS::default();
                 let _ = ControlService(old, SERVICE_CONTROL_STOP, &mut st);
                 let _ = DeleteService(old);

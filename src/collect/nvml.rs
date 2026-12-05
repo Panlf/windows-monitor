@@ -1,9 +1,9 @@
 //! NVIDIA 管理库（NVML）动态加载：GPU 使用率/温度/频率/显存
 //! 仅在机器上存在 nvml.dll（NVIDIA 驱动）时可用；A 卡/I 卡走 PDH 兜底。
 
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{PCSTR, PCWSTR};
 
 use crate::util;
 
@@ -58,13 +58,15 @@ impl Nvml {
                 nb.push(0);
                 GetProcAddress(module, PCSTR(nb.as_ptr())).map(|f| f as usize)
             };
-            let init: FnInit = std::mem::transmute(get("nvmlInit_v2")?);
+            let init: FnInit = std::mem::transmute::<usize, FnInit>(get("nvmlInit_v2")?);
             if init() != 0 {
                 let _ = FreeLibrary(module);
                 return None;
             }
-            let get_count: FnGetCount = std::mem::transmute(get("nvmlDeviceGetCount_v2")?);
-            let get_handle: FnGetHandle = std::mem::transmute(get("nvmlDeviceGetHandleByIndex_v2")?);
+            let get_count: FnGetCount =
+                std::mem::transmute::<usize, FnGetCount>(get("nvmlDeviceGetCount_v2")?);
+            let get_handle: FnGetHandle =
+                std::mem::transmute::<usize, FnGetHandle>(get("nvmlDeviceGetHandleByIndex_v2")?);
             let mut count: u32 = 0;
             if get_count(&mut count) != 0 || count == 0 {
                 return None;
@@ -75,11 +77,13 @@ impl Nvml {
             }
             Some(Nvml {
                 module,
-                shutdown: std::mem::transmute(get("nvmlShutdown")?),
-                get_util: std::mem::transmute(get("nvmlDeviceGetUtilizationRates")?),
-                get_temp: std::mem::transmute(get("nvmlDeviceGetTemperature")?),
-                get_clock: std::mem::transmute(get("nvmlDeviceGetClockInfo")?),
-                get_mem: std::mem::transmute(get("nvmlDeviceGetMemoryInfo")?),
+                shutdown: std::mem::transmute::<usize, FnShutdown>(get("nvmlShutdown")?),
+                get_util: std::mem::transmute::<usize, FnGetUtil>(get(
+                    "nvmlDeviceGetUtilizationRates",
+                )?),
+                get_temp: std::mem::transmute::<usize, FnGetTemp>(get("nvmlDeviceGetTemperature")?),
+                get_clock: std::mem::transmute::<usize, FnGetClock>(get("nvmlDeviceGetClockInfo")?),
+                get_mem: std::mem::transmute::<usize, FnGetMem>(get("nvmlDeviceGetMemoryInfo")?),
                 device,
             })
         }
@@ -108,7 +112,11 @@ impl Nvml {
             if (self.get_clock)(self.device, 0, &mut c) == 0 && c > 0 {
                 s.clock_mhz = Some(c);
             }
-            let mut m = NvmlMemory { total: 0, free: 0, used: 0 };
+            let mut m = NvmlMemory {
+                total: 0,
+                free: 0,
+                used: 0,
+            };
             if (self.get_mem)(self.device, &mut m) == 0 && m.total > 0 {
                 s.mem_used = Some(m.used);
                 s.mem_total = Some(m.total);

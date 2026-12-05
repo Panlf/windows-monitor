@@ -67,9 +67,13 @@ impl PdhSensors {
                 None => per_gpu.push((phys, v)),
             }
         }
-        per_gpu.into_iter().map(|(_, v)| v).fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a: f64| a.max(v)))
-        }).map(|v| (v.min(100.0)) as f32)
+        per_gpu
+            .into_iter()
+            .map(|(_, v)| v)
+            .fold(None, |acc: Option<f64>, v| {
+                Some(acc.map_or(v, |a: f64| a.max(v)))
+            })
+            .map(|v| (v.min(100.0)) as f32)
     }
 
     /// 已用显存（字节）：按物理 GPU 汇总 Dedicated Usage 取最大值

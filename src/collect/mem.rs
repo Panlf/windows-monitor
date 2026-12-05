@@ -9,8 +9,10 @@ pub struct MemSample {
 }
 
 pub fn mem() -> MemSample {
-    let mut ms = MEMORYSTATUSEX::default();
-    ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_err() {
         return MemSample {
             used_pct: 0.0,
